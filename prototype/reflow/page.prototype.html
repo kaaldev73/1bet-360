@@ -1,0 +1,392 @@
+<!doctype html>
+<!-- PROTOTYPE: throwaway page shell. Edit this file, then run: node prototype/reflow/build.prototype.ts -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ONEBET 360 · Reflow prototype</title>
+<style>
+  :root { --accent: #3b5bdb; --accent-soft: #edf2ff; --ink: #1f2430; --muted: #6b7280; --line: #e5e7eb; --bg: #fafafa; --risk: #c92a2a; --risk-soft: #fff5f5; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
+  header { padding: 18px 28px; border-bottom: 1px solid var(--line); background: #fff; }
+  header h1 { margin: 0 0 4px; font-size: 20px; }
+  header p { margin: 0; color: var(--muted); max-width: 980px; }
+  .badge { display: inline-block; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; background: var(--accent-soft); color: var(--accent); padding: 2px 8px; border-radius: 99px; margin-left: 8px; vertical-align: middle; }
+  .layout { display: grid; grid-template-columns: 380px 1fr; height: calc(100vh - 92px); }
+  aside { overflow-y: auto; border-right: 1px solid var(--line); background: #fff; padding: 18px 20px 40px; }
+  main { overflow: auto; padding: 18px 28px 60px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 22px 0 10px; }
+  h2:first-child { margin-top: 0; }
+  button { font: inherit; cursor: pointer; border: 1px solid var(--line); background: #fff; border-radius: 8px; padding: 6px 10px; color: var(--ink); }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  select, input { font: inherit; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: #fff; max-width: 100%; }
+  input[type=number] { width: 64px; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .tabs button { font-size: 12.5px; padding: 4px 9px; }
+  .tabs button.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .scenario { border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+  .scenario .q { font-size: 12px; color: var(--accent); font-weight: 600; }
+  .scenario p { margin: 6px 0 10px; color: #374151; }
+  .steps { display: flex; flex-direction: column; gap: 6px; }
+  .steps button { text-align: left; }
+  .steps button.done { color: var(--muted); text-decoration: line-through; }
+  .steps button.next { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .rule { margin-bottom: 12px; }
+  .rule .label { font-weight: 600; font-size: 13px; }
+  .rule .help { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+  .seg { display: flex; flex-wrap: wrap; gap: 4px; }
+  .seg button { font-size: 12.5px; padding: 3px 8px; }
+  .seg button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .action { border-top: 1px solid var(--line); padding: 10px 0; }
+  .action .label { font-weight: 600; font-size: 13px; margin-bottom: 6px; }
+  .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .banner { border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; border: 1px solid var(--line); background: #fff; }
+  .banner.fits { border-color: #b2f2bb; background: #f4fdf5; }
+  .banner.reflow { border-color: var(--accent); background: var(--accent-soft); }
+  .banner h3 { margin: 0 0 6px; font-size: 15px; }
+  .banner ul { margin: 6px 0; padding-left: 18px; }
+  .banner .actions { margin-top: 10px; display: flex; gap: 8px; }
+  .msg { color: var(--muted); margin-bottom: 12px; }
+  .changes { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; font-size: 13px; margin: 6px 0; }
+  .changes .was { color: var(--muted); text-decoration: line-through; }
+  .risk { color: var(--risk); }
+  .viewtoggle { display: flex; gap: 6px; align-items: center; margin: 4px 0 10px; }
+  .viewtoggle button.on { background: var(--ink); color: #fff; border-color: var(--ink); }
+  table.grid { border-collapse: separate; border-spacing: 0; font-size: 12px; }
+  table.grid th, table.grid td { border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); vertical-align: top; }
+  table.grid th { position: sticky; top: 0; background: #fff; font-weight: 600; padding: 6px; white-space: nowrap; z-index: 1; }
+  table.grid th.who, table.grid td.who { position: sticky; left: 0; background: #fff; z-index: 2; text-align: left; min-width: 150px; padding: 6px 8px; }
+  table.grid td.who .div { color: var(--muted); font-size: 11px; }
+  table.grid td.cell { width: 124px; min-width: 124px; max-width: 124px; padding: 4px; background: #fff; }
+  table.grid td.cell.changed { background: #fff9db; box-shadow: inset 0 0 0 2px #fab005; }
+  table.grid td.cell.off { background: repeating-linear-gradient(45deg, #f3f4f6, #f3f4f6 6px, #fff 6px, #fff 12px); color: var(--muted); text-align: center; }
+  table.grid th.today { color: var(--accent); }
+  .cap { color: var(--muted); font-size: 11px; display: flex; justify-content: space-between; }
+  .cap .int { color: #e8590c; }
+  .chip { border-radius: 5px; padding: 2px 5px; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-left: 4px solid; }
+  .chip.qc { background-image: repeating-linear-gradient(135deg, transparent, transparent 4px, rgba(255,255,255,.7) 4px, rgba(255,255,255,.7) 8px); font-style: italic; }
+  .chip.atrisk { outline: 1.5px solid var(--risk); }
+  .chip.hl { outline: 2px solid var(--ink); }
+  table.jobs { border-collapse: collapse; font-size: 12.5px; margin-top: 8px; width: 100%; max-width: 1200px; background: #fff; }
+  table.jobs th, table.jobs td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); }
+  table.jobs th { color: var(--muted); font-weight: 600; }
+  .pill { display: inline-block; border-radius: 99px; padding: 1px 8px; font-size: 11.5px; }
+  .pill.ok { background: #ebfbee; color: #2b8a3e; }
+  .pill.atrisk { background: var(--risk-soft); color: var(--risk); }
+  .pill.held { background: #fff4e6; color: #d9480f; }
+  .pill.new { background: var(--accent-soft); color: var(--accent); }
+  .muted { color: var(--muted); }
+  .decisions td { padding: 3px 8px 3px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>ONEBET 360 · Reflow and day-splitting <span class="badge">Prototype · throwaway</span></h1>
+  <p><b>The question:</b> do the reflow and day-splitting rules feel right on realistic schedules? Each Designer has a daily Production capacity. Jobs are split across days to fit, and QC blocks sit on the Reviewer's time.
+  When urgent work or lost capacity no longer fits, the system builds a <b>Reflow proposal</b>. Nothing moves until the Lead approves it. Deadlines never move; Jobs that would miss them become <b>At-risk</b>.
+  The six open questions are switchable under <i>Rules</i>. Flip them and watch the proposal change. The team and Jobs are made-up sample data.</p>
+</header>
+<div class="layout">
+  <aside id="side"></aside>
+  <main id="main"></main>
+</div>
+<script>
+/*__MODULES__*/
+
+// ---------------- page shell (throwaway) ----------------
+
+const RULES = [
+  { key: 'priority', label: 'Q1 · Priority order', help: 'When Jobs compete for the same hours, which goes first?',
+    options: [['deadline', 'Earliest deadline first'], ['keep-order', 'Keep current order, urgent Jobs to the front']] },
+  { key: 'preemptInProgress', label: 'Q1 · Pre-emption', help: 'May other work go ahead of a Job already in progress?',
+    options: [[false, 'No, finish in-progress Jobs first'], [true, 'Yes, it can be pre-empted']] },
+  { key: 'step', label: 'Q2 · Split granularity', help: 'Smallest piece of a Job on one day.',
+    options: [[1, 'Whole hours'], [0.5, 'Half hours'], [0, 'Any amount']] },
+  { key: 'contiguous', label: 'Q3 · Gaps in a split Job', help: 'Once a Job starts, must it get time every working day until done?',
+    options: [[false, 'May skip days'], [true, 'Must be contiguous']] },
+  { key: 'qcWhen', label: 'Q4 · When QC blocks are planned', help: 'On the Reviewer\'s capacity.',
+    options: [['up-front', 'From the start'], ['at-peer-review', 'Only when the Job reaches peer review QC']] },
+  { key: 'qcSize', label: 'Q4 · QC block size', help: '',
+    options: [['fraction', '15% of Estimated hours'], ['lead-entered', 'Entered by the Lead']] },
+  { key: 'scope', label: 'Q5 · Who a proposal may move Jobs to', help: 'For At-risk Jobs. Needs the skill; can\'t be the Job\'s own Reviewer.',
+    options: [['designer', 'No one: reshuffle only'], ['division', 'Same Division'], ['any-division', 'Any Division']] },
+  { key: 'rework', label: 'Q6 · Rework after failed QC', help: 'The Designer gets new hours on the same Job.',
+    options: [['queue', 'Queue by deadline'], ['front', 'Jump to the front'], ['unplanned', 'Not planned']] },
+];
+
+let ui;
+function fresh(rules) {
+  return { rules, current: initialSchedule(sampleTeam(), rules), pending: null, view: 'proposed', msg: '', walk: ui ? ui.walk : null, newJobs: 0 };
+}
+ui = fresh({ ...defaultPolicies });
+let tab = scenarios[0].id;
+
+// ---- actions ----
+function doChange(change, msg) {
+  const replaced = ui.pending ? ' (The earlier unapproved proposal was discarded.)' : '';
+  ui.pending = { change, proposal: proposeReflow(ui.current, change, ui.rules) };
+  ui.view = 'proposed';
+  ui.msg = msg + replaced;
+}
+function setRule(patch) {
+  ui.rules = { ...ui.rules, ...patch };
+  if (ui.pending) ui.pending.proposal = proposeReflow(ui.current, ui.pending.change, ui.rules);
+  ui.msg = 'Rule changed.' + (ui.pending ? ' The pending proposal was rebuilt with it.' : ' It applies to the next change.');
+}
+function decide(jobId, decision) {
+  const c = ui.pending.change;
+  ui.pending.change = { ...c, decisions: { ...(c.decisions || {}), [jobId]: decision } };
+  ui.pending.proposal = proposeReflow(ui.current, ui.pending.change, ui.rules);
+  ui.msg = `Lead marked "${jobOf(ui.current, jobId).title}" ${decision === 'critical' ? 'Critical' : 'Held'}.`;
+}
+function approve() {
+  if (!ui.pending) return;
+  ui.current = ui.pending.proposal.schedule;
+  ui.pending = null;
+  ui.msg = 'The Lead approved the proposal. It is now the current schedule.';
+}
+function reject() { ui.pending = null; ui.msg = 'The Lead rejected the proposal. Nothing moved.'; }
+
+function runStep(step) {
+  if (step.do === 'change') doChange(step.change, step.label);
+  else if (step.do === 'rule') setRule(step.patch);
+  else if (step.do === 'decide') decide(step.jobId, step.decision);
+  else if (step.do === 'approve') approve();
+}
+function startWalk(id) {
+  const sc = scenarios.find((s) => s.id === id);
+  ui = fresh({ ...defaultPolicies, ...(sc.rules || {}) });
+  ui.walk = { id, next: 0 };
+  ui.msg = 'Walkthrough started from the standard team, with rules reset.';
+}
+
+// ---- helpers ----
+const day = (s, d) => s.calendar.days[d] ?? 'after the window';
+const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+function hue(jobId) { let h = 0; for (const c of jobId) h = (h * 31 + c.charCodeAt(0)) % 360; return (h * 47) % 360; }
+function shown() { return ui.pending && ui.view === 'proposed' ? ui.pending.proposal.schedule : ui.current; }
+function cellSig(s, designerId, d) {
+  return s.allocations.filter((a) => a.designerId === designerId && a.day === d).map((a) => a.jobId + a.kind + a.hours).sort().join();
+}
+
+// ---- rendering ----
+function renderSide() {
+  const sc = scenarios.find((s) => s.id === tab);
+  const walking = ui.walk && ui.walk.id === tab;
+  let h = '<h2>Guided walkthroughs</h2><div class="tabs">' +
+    scenarios.map((s) => `<button class="${s.id === tab ? 'on' : ''}" data-tab="${s.id}">${esc(s.title)}</button>`).join('') + '</div>';
+  h += `<div class="scenario"><div class="q">${esc(sc.question)}</div><p>${esc(sc.description)}</p>`;
+  h += `<button class="primary" data-start="${sc.id}">${walking ? 'Restart' : 'Start'} this walkthrough</button>`;
+  h += '<div class="steps" style="margin-top:10px">' + sc.steps.map((st, i) => {
+    const cls = !walking ? '' : i < ui.walk.next ? 'done' : i === ui.walk.next ? 'next' : '';
+    const dis = !walking || i !== ui.walk.next ? 'disabled' : '';
+    return `<button class="${cls}" data-step="${i}" ${dis}>${i + 1}. ${esc(st.label)}</button>`;
+  }).join('') + '</div></div>';
+
+  h += '<h2>Rules (the open questions)</h2>';
+  for (const r of RULES) {
+    h += `<div class="rule"><div class="label">${r.label}</div>${r.help ? `<div class="help">${esc(r.help)}</div>` : ''}<div class="seg">` +
+      r.options.map(([v, l]) => `<button class="${ui.rules[r.key] === v ? 'on' : ''}" data-rule="${r.key}" data-val='${JSON.stringify(v)}'>${esc(l)}</button>`).join('') + '</div></div>';
+  }
+
+  const s = ui.current;
+  const dOpts = (sel) => s.calendar.days.map((d, i) => `<option value="${i}" ${i === sel ? 'selected' : ''}>${d}</option>`).join('');
+  const pOpts = (sel) => s.designers.map((d) => `<option value="${d.id}" ${d.id === sel ? 'selected' : ''}>${d.name} (${d.division})</option>`).join('');
+  const active = s.jobs.filter((j) => j.remainingHours > 0 || j.status === 'peer-qc');
+  const jOpts = (filter) => active.filter(filter).map((j) => `<option value="${j.id}">${esc(j.title)} (${designerOf(s, j.designerId).name})</option>`).join('');
+  const offices = [...new Set(s.designers.map((d) => d.office))];
+  const skills = [...new Set(s.designers.flatMap((d) => d.skills))];
+  h += '<h2>Free play</h2>';
+  h += `<div class="action"><div class="label">Urgent Job arrives</div><div class="row">
+    For <select id="uj-who">${pOpts('asha')}</select> reviewed by <select id="uj-rev">${pOpts('chitra')}</select>
+    <input id="uj-title" value="Urgent request" size="14"> <input id="uj-h" type="number" value="6" step="0.5" min="0.5">h
+    skill <select id="uj-skill">${skills.map((k) => `<option>${k}</option>`).join('')}</select>
+    due <select id="uj-due">${dOpts(2)}</select> <button data-act="urgent">Add</button></div></div>`;
+  h += `<div class="action"><div class="label">Designer logs an Interruption</div><div class="row">
+    <select id="int-who">${pOpts('ben')}</select> on <select id="int-day">${dOpts(0)}</select>
+    <input id="int-h" type="number" value="1.5" step="0.5" min="0.5">h <button data-act="interruption">Log</button></div></div>`;
+  h += `<div class="action"><div class="label">Emergency leave</div><div class="row">
+    <select id="lv-who">${pOpts('asha')}</select> from <select id="lv-from">${dOpts(0)}</select> to <select id="lv-to">${dOpts(2)}</select>
+    <button data-act="leave">Mark leave</button></div></div>`;
+  h += `<div class="action"><div class="label">Regional public holiday</div><div class="row">
+    <select id="hol-office">${offices.map((o) => `<option>${o}</option>`).join('')}</select> office on <select id="hol-day">${dOpts(3)}</select>
+    <button data-act="holiday">Add holiday</button></div></div>`;
+  h += `<div class="action"><div class="label">Job reaches peer review QC (production done)</div><div class="row">
+    <select id="pr-job">${jOpts((j) => j.status !== 'peer-qc')}</select> <button data-act="peer">Send to peer review</button></div></div>`;
+  h += `<div class="action"><div class="label">Job fails QC: Rework</div><div class="row">
+    <select id="rw-job">${jOpts(() => true)}</select> <input id="rw-h" type="number" value="2" step="0.5" min="0.5">h <button data-act="rework">Send back</button></div></div>`;
+  h += `<div class="action"><div class="row"><button data-act="replan">Re-plan the whole team with the current rules</button>
+    <button data-act="reset">Reset the team</button></div></div>`;
+  document.getElementById('side').innerHTML = h;
+}
+
+function renderProposal() {
+  if (!ui.pending) return '';
+  const p = ui.pending.proposal;
+  const s = p.schedule;
+  const name = (id) => designerOf(s, id).name;
+  let h = `<div class="banner ${p.kind}">`;
+  h += p.kind === 'fits'
+    ? '<h3>Fits without moving anything already planned</h3><div>The new work goes into free time. The Lead can still approve or reject it.</div>'
+    : '<h3>Reflow proposal: waiting for the Lead</h3><div>Planned work has to move. Nothing changes until the Lead approves.</div>';
+  if (p.leaveDecisions.length) {
+    h += '<div style="margin-top:8px"><b>Emergency leave: the Lead decides each Job</b> <span class="muted">(due within 2 working days of the leave suggests Critical)</span><table class="decisions">' +
+      p.leaveDecisions.map((d) => {
+        const j = jobOf(s, d.jobId);
+        const btn = (v, l) => `<button class="${d.decision === v ? 'primary' : ''}" data-decide="${d.jobId}" data-val="${v}">${l}</button>`;
+        return `<tr><td>${esc(j.title)} <span class="muted">due ${day(s, j.deadline)}, suggested ${d.suggested}</span></td><td>${btn('critical', 'Critical: reassign')} ${btn('held', 'Held: pause')}</td></tr>`;
+      }).join('') + '</table></div>';
+  }
+  if (p.changes.length) {
+    h += '<div style="margin-top:8px"><b>What moves</b></div><div class="changes">' + p.changes.map((c) => {
+      const j = jobOf(s, c.jobId);
+      const re = c.reassigned ? ` <b>→ reassigned ${name(c.reassigned.from)} to ${name(c.reassigned.to)}</b>` : '';
+      return `<div><b>${esc(j.title)}</b>${re}</div><div><div class="was">${esc(c.before)}</div><div>${esc(c.after)}</div></div>`;
+    }).join('') + '</div>';
+  }
+  const risky = p.outcomes.filter((o) => o.atRisk);
+  if (risky.length) {
+    h += '<div class="risk" style="margin-top:6px"><b>At-risk after this proposal</b></div><ul class="risk">' +
+      risky.map((o) => `<li>${esc(jobOf(s, o.jobId).title)} (due ${day(s, jobOf(s, o.jobId).deadline)}): ${esc(o.reasons.join('; '))}</li>`).join('') + '</ul>';
+  }
+  if (p.notes.length) h += '<ul>' + p.notes.map((n) => `<li>${esc(n)}</li>`).join('') + '</ul>';
+  h += '<div class="actions"><button class="primary" data-act="approve">Lead approves</button><button data-act="reject">Lead rejects</button></div></div>';
+  return h;
+}
+
+function renderGrid() {
+  const s = shown();
+  const before = ui.current;
+  const outcomes = new Map(evaluate(s, s.allocations, ui.rules).map((o) => [o.jobId, o]));
+  let h = '<table class="grid"><thead><tr><th class="who">Designer</th>' +
+    s.calendar.days.map((d, i) => `<th class="${i === s.today ? 'today' : ''}">${d}${i === s.today ? ' · today' : ''}</th>`).join('') + '</tr></thead><tbody>';
+  for (const d of s.designers) {
+    h += `<tr><td class="who"><b>${d.name}</b><div class="div">${d.division} · ${d.office} office · ${d.capacity}h/day</div></td>`;
+    s.calendar.days.forEach((_, i) => {
+      const changed = ui.pending && ui.view === 'proposed' && cellSig(before, d.id, i) !== cellSig(s, d.id, i);
+      const cap = capacity(s, d.id, i);
+      const onLeave = (s.leave[d.id] || []).includes(i);
+      const hol = (s.calendar.holidays[d.office] || []).includes(i);
+      const xs = s.allocations.filter((a) => a.designerId === d.id && a.day === i);
+      if (cap === 0 && !xs.length) {
+        h += `<td class="cell off ${changed ? 'changed' : ''}">${onLeave ? 'Leave' : hol ? 'Regional holiday' : 'No capacity'}</td>`;
+        return;
+      }
+      const used = xs.reduce((t, a) => t + a.hours, 0);
+      const int = s.interruptions[d.id]?.[i];
+      h += `<td class="cell ${changed ? 'changed' : ''}"><div class="cap"><span>${fmt(used)} / ${fmt(cap)}h</span>${int ? `<span class="int">−${fmt(int)}h interruption</span>` : ''}</div>`;
+      for (const a of xs) {
+        const j = jobOf(s, a.jobId);
+        const o = outcomes.get(a.jobId);
+        const hu = hue(a.jobId);
+        const label = (a.kind === 'qc' ? 'QC: ' : '') + j.title;
+        h += `<div class="chip ${a.kind === 'qc' ? 'qc' : ''} ${o && o.atRisk ? 'atrisk' : ''}" data-job="${a.jobId}" title="${esc(label)}: ${fmt(a.hours)}h (due ${day(s, j.deadline)})"
+          style="background-color:hsl(${hu} 70% 93%);border-color:hsl(${hu} 55% 50%)">${fmt(a.hours)}h ${esc(label)}</div>`;
+      }
+      h += '</td>';
+    });
+    h += '</tr>';
+  }
+  return h + '</tbody></table>';
+}
+
+function renderJobs() {
+  const s = shown();
+  const outcomes = evaluate(s, s.allocations, ui.rules);
+  const rows = outcomes.map((o) => {
+    const j = jobOf(s, o.jobId);
+    const status = { accepted: 'accepted', wip: 'work in progress', 'peer-qc': 'peer review QC' }[j.status];
+    const pills = [
+      o.atRisk ? '<span class="pill atrisk">At-risk</span>' : '<span class="pill ok">On track</span>',
+      o.held ? '<span class="pill held">Held · renegotiate deadline</span>' : '',
+      j.urgent ? '<span class="pill new">urgent</span>' : '',
+    ].join(' ');
+    const split = o.pieces > 1 ? `${o.pieces} days` + (o.skippedDays.length ? `, skips ${o.skippedDays.map((d) => day(s, d)).join(', ')}` : '') : o.pieces === 1 ? '1 day' : '–';
+    const who = designerOf(s, j.designerId).name + (j.reassignedFrom && j.reassignedFrom !== j.designerId ? ` <span class="muted">(was ${designerOf(s, j.reassignedFrom).name})</span>` : '');
+    return `<tr data-job="${j.id}"><td>${esc(j.title)}</td><td>${who}</td><td>${designerOf(s, j.reviewerId).name}</td><td>${status}</td>
+      <td>${fmt(j.estimatedHours)}h / ${fmt(j.status === 'peer-qc' ? 0 : j.remainingHours)}h</td><td>${fmt(qcHoursFor(j, ui.rules))}h</td>
+      <td>${day(s, j.deadline)}</td><td>${o.finish === null ? '–' : day(s, o.finish)}</td><td>${o.qcFinish === null ? '<span class="muted">not planned</span>' : day(s, o.qcFinish)}</td>
+      <td>${split}</td><td>${pills}</td></tr>`;
+  }).join('');
+  return `<table class="jobs"><thead><tr><th>Job</th><th>Designer</th><th>Reviewer</th><th>Status</th><th>Estimated / left</th><th>QC block</th>
+    <th>Deadline</th><th>Production done</th><th>QC done</th><th>Split</th><th>State</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function renderMain() {
+  let h = ui.msg ? `<div class="msg">${esc(ui.msg)}</div>` : '';
+  h += renderProposal();
+  h += '<h2>Schedule</h2>';
+  if (ui.pending) {
+    h += `<div class="viewtoggle">Show: <button class="${ui.view === 'proposed' ? 'on' : ''}" data-view="proposed">Proposed</button>
+      <button class="${ui.view === 'current' ? 'on' : ''}" data-view="current">Current (approved)</button>
+      <span class="muted">Yellow cells change if the Lead approves. Hatched chips are QC blocks; red outline means At-risk.</span></div>`;
+  } else h += '<div class="muted" style="margin-bottom:10px">The current, approved schedule. Hatched chips are QC blocks; red outline means At-risk. Hover a chip to see all of that Job.</div>';
+  h += renderGrid();
+  h += '<h2>Jobs</h2>' + renderJobs();
+  document.getElementById('main').innerHTML = h;
+}
+
+function render() { renderSide(); renderMain(); }
+
+// ---- events ----
+const val = (id) => document.getElementById(id).value;
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b || b.disabled) return;
+  if (b.dataset.tab) { tab = b.dataset.tab; return render(); }
+  if (b.dataset.start) { startWalk(b.dataset.start); return render(); }
+  if (b.dataset.step) {
+    const sc = scenarios.find((s) => s.id === ui.walk.id);
+    runStep(sc.steps[ui.walk.next]);
+    ui.walk.next++;
+    return render();
+  }
+  if (b.dataset.rule) { setRule({ [b.dataset.rule]: JSON.parse(b.dataset.val) }); return render(); }
+  if (b.dataset.decide) { decide(b.dataset.decide, b.dataset.val); return render(); }
+  if (b.dataset.view) { ui.view = b.dataset.view; return renderMain(); }
+  const act = b.dataset.act;
+  const s = ui.current;
+  if (act === 'urgent') {
+    const id = 'N' + ++ui.newJobs;
+    const who = val('uj-who');
+    const rev = val('uj-rev') === who ? s.designers.find((d) => d.id !== who).id : val('uj-rev');
+    doChange({ type: 'urgent-job', job: urgentJob(id, val('uj-title'), who, rev, val('uj-skill'), Number(val('uj-h')), Number(val('uj-due')), 1) },
+      `Urgent Job "${val('uj-title')}" for ${designerOf(s, who).name}.`);
+  } else if (act === 'interruption') {
+    doChange({ type: 'interruption', designerId: val('int-who'), day: Number(val('int-day')), hours: Number(val('int-h')) },
+      `${designerOf(s, val('int-who')).name} logged a ${val('int-h')}h Interruption.`);
+  } else if (act === 'leave') {
+    const from = Number(val('lv-from')), to = Math.max(from, Number(val('lv-to')));
+    doChange({ type: 'leave', designerId: val('lv-who'), from, to }, `${designerOf(s, val('lv-who')).name} is on emergency leave.`);
+  } else if (act === 'holiday') {
+    doChange({ type: 'holiday', office: val('hol-office'), day: Number(val('hol-day')) }, `Regional holiday for the ${val('hol-office')} office.`);
+  } else if (act === 'peer') {
+    doChange({ type: 'peer-review', jobId: val('pr-job') }, `"${jobOf(s, val('pr-job')).title}" reached peer review QC.`);
+  } else if (act === 'rework') {
+    doChange({ type: 'rework', jobId: val('rw-job'), hours: Number(val('rw-h')) }, `"${jobOf(s, val('rw-job')).title}" failed QC.`);
+  } else if (act === 'replan') doChange({ type: 'replan' }, 'Re-plan the whole team with the current rules.');
+  else if (act === 'reset') { ui = fresh({ ...defaultPolicies }); ui.walk = null; ui.msg = 'Team reset.'; }
+  else if (act === 'approve') approve();
+  else if (act === 'reject') reject();
+  else return;
+  if (ui.walk && ['urgent', 'interruption', 'leave', 'holiday', 'peer', 'rework', 'replan', 'approve', 'reject'].includes(act)) {
+    // a free-play action, or approving outside the step list, takes you off the walkthrough's script
+    const sc = scenarios.find((x) => x.id === ui.walk.id);
+    const expected = sc.steps[ui.walk.next];
+    if (act === 'approve' && expected && expected.do === 'approve') ui.walk.next++;
+    else ui.walk = null;
+  }
+  render();
+});
+let hlStyle = document.createElement('style');
+document.head.appendChild(hlStyle);
+document.addEventListener('mouseover', (e) => {
+  const c = e.target.closest('[data-job]');
+  hlStyle.textContent = c ? `.chip[data-job="${c.dataset.job}"]{outline:2px solid #1f2430} tr[data-job="${c.dataset.job}"]{background:#f1f3f5}` : '';
+});
+render();
+</script>
+</body>
+</html>
