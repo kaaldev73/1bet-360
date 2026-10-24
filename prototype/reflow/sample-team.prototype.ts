@@ -53,7 +53,7 @@ export function sampleTeam(): Omit<Schedule, 'allocations'> {
     job('J23', 'Dashboard icons', 'gopal', 'farah', 'illustration', 6, 6, 8, 1),
   ];
 
-  return { calendar, designers, jobs, today: 0, leave: {}, interruptions: {} };
+  return { calendar, designers, jobs, today: 0, leave: {}, interruptions: {}, overtime: {} };
 }
 
 // An urgent Job the walkthroughs drop onto someone's schedule.

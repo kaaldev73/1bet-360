@@ -56,7 +56,7 @@ A Job whose scheduled hours no longer fit before its deadline. Its deadline does
 A member of the design team who produces Jobs and does peer QC on other Designers' Jobs.
 
 **Reviewer**:
-The Designer who does peer QC on a Job.
+The Designer who does peer QC on a Job. The Lead can change a Job's Reviewer when the current one isn't available.
 
 **Lead**:
 The person who runs a Division. A Lead assigns Jobs, sets estimated hours, does lead review, and decides how to handle a Designer's leave.
@@ -78,11 +78,11 @@ _Avoid_: Client, customer
 The hours a Designer has for Jobs and QC blocks on a working day. It is set per Designer, 7 of an 8-hour day by default, and is zero on leave days and regional public holidays. Logged Interruptions reduce it.
 
 **Reflow proposal**:
-A suggested rescheduling of a Designer's Jobs, including splitting Jobs across days, made when urgent work or reduced capacity no longer fits. Nothing moves until the Lead approves it. Deadlines never move; Jobs that miss them become At-risk.
+A suggested rescheduling of a Designer's Jobs, including splitting Jobs across days, made when urgent work or reduced capacity no longer fits. It tries not to touch other Designers' work. Nothing moves until the Lead approves it. Deadlines never move; Jobs that miss them become At-risk.
 _Avoid_: Auto-reschedule
 
 **Time entry**:
-A Designer's end-of-day record of actual hours, split across Jobs, QC blocks and Interruptions.
+A Designer's end-of-day record of actual hours, split across Jobs, QC blocks, Interruptions and Overtime.
 _Avoid_: Timesheet, timer
 
 **Misc allowance**:
@@ -100,6 +100,10 @@ The time a Designer logs against a Job. Productive-hours reporting uses actual h
 **Interruption**:
 Unplanned non-productive time, such as an ad hoc alert or a random meeting, that goes beyond the misc allowance.
 _Avoid_: Escalation (when it means the time spent)
+
+**Overtime**:
+Hours a Designer works beyond their shift, usually on an ad hoc Job. The Lead approves it, it adds to that day's production capacity, and the company pays for it.
+_Avoid_: Extra hours, extended shift (when they mean the hours themselves)
 
 **Utilization**:
 Scheduled hours as a share of production capacity, for a Designer or a Division.

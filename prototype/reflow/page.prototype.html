@@ -65,6 +65,7 @@
   table.grid th.today { color: var(--accent); }
   .cap { color: var(--muted); font-size: 11px; display: flex; justify-content: space-between; }
   .cap .int { color: #e8590c; }
+  .cap .ot { color: #2b8a3e; }
   .chip { border-radius: 5px; padding: 2px 5px; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-left: 4px solid; }
   .chip.qc { background-image: repeating-linear-gradient(135deg, transparent, transparent 4px, rgba(255,255,255,.7) 4px, rgba(255,255,255,.7) 8px); font-style: italic; }
   .chip.atrisk { outline: 1.5px solid var(--risk); }
@@ -114,6 +115,8 @@ const RULES = [
     options: [['designer', 'No one: reshuffle only'], ['division', 'Same Division'], ['any-division', 'Any Division']] },
   { key: 'rework', label: 'Q6 · Rework after failed QC', help: 'The Designer gets new hours on the same Job.',
     options: [['queue', 'Queue by deadline'], ['front', 'Jump to the front'], ['unplanned', 'Not planned']] },
+  { key: 'ripple', label: 'Decided · Who a reflow re-plans', help: 'Decided: try not to touch other Designers\' work. Walkthroughs 1 to 7 were written for "everyone".',
+    options: [['everyone', 'Everyone'], ['touched-only', 'Only the Designers the change touches']] },
 ];
 
 let ui;
@@ -141,6 +144,12 @@ function decide(jobId, decision) {
   ui.pending.proposal = proposeReflow(ui.current, ui.pending.change, ui.rules);
   ui.msg = `Lead marked "${jobOf(ui.current, jobId).title}" ${decision === 'critical' ? 'Critical' : 'Held'}.`;
 }
+function leadAction(step, msg) {
+  const change = withLeadAction(ui.pending ? ui.pending.change : null, step);
+  ui.pending = { change, proposal: proposeReflow(ui.current, change, ui.rules) };
+  ui.view = 'proposed';
+  ui.msg = msg;
+}
 function approve() {
   if (!ui.pending) return;
   ui.current = ui.pending.proposal.schedule;
@@ -153,6 +162,7 @@ function runStep(step) {
   if (step.do === 'change') doChange(step.change, step.label);
   else if (step.do === 'rule') setRule(step.patch);
   else if (step.do === 'decide') decide(step.jobId, step.decision);
+  else if (step.do === 'reviewer' || step.do === 'overtime') leadAction(step, step.label);
   else if (step.do === 'approve') approve();
 }
 function startWalk(id) {
@@ -210,6 +220,11 @@ function renderSide() {
   h += `<div class="action"><div class="label">Emergency leave</div><div class="row">
     <select id="lv-who">${pOpts('asha')}</select> from <select id="lv-from">${dOpts(0)}</select> to <select id="lv-to">${dOpts(2)}</select>
     <button data-act="leave">Mark leave</button></div></div>`;
+  h += `<div class="action"><div class="label">Lead approves Overtime</div><div class="row">
+    <select id="ot-who">${pOpts('asha')}</select> on <select id="ot-day">${dOpts(3)}</select>
+    <input id="ot-h" type="number" value="2" step="0.5" min="0.5">h <button data-act="overtime">Approve Overtime</button></div></div>`;
+  h += `<div class="action"><div class="label">Lead changes a Reviewer</div><div class="row">
+    <select id="rv-job">${jOpts(() => true)}</select> to <select id="rv-who">${pOpts('farah')}</select> <button data-act="reviewer">Change Reviewer</button></div></div>`;
   h += `<div class="action"><div class="label">Regional public holiday</div><div class="row">
     <select id="hol-office">${offices.map((o) => `<option>${o}</option>`).join('')}</select> office on <select id="hol-day">${dOpts(3)}</select>
     <button data-act="holiday">Add holiday</button></div></div>`;
@@ -242,7 +257,8 @@ function renderProposal() {
   if (p.changes.length) {
     h += '<div style="margin-top:8px"><b>What moves</b></div><div class="changes">' + p.changes.map((c) => {
       const j = jobOf(s, c.jobId);
-      const re = c.reassigned ? ` <b>→ reassigned ${name(c.reassigned.from)} to ${name(c.reassigned.to)}</b>` : '';
+      const re = (c.reassigned ? ` <b>→ reassigned ${name(c.reassigned.from)} to ${name(c.reassigned.to)}</b>` : '') +
+        (c.reviewer ? ` <b>→ Reviewer ${name(c.reviewer.from)} to ${name(c.reviewer.to)}</b>` : '');
       return `<div><b>${esc(j.title)}</b>${re}</div><div><div class="was">${esc(c.before)}</div><div>${esc(c.after)}</div></div>`;
     }).join('') + '</div>';
   }
@@ -251,6 +267,14 @@ function renderProposal() {
     h += '<div class="risk" style="margin-top:6px"><b>At-risk after this proposal</b></div><ul class="risk">' +
       risky.map((o) => `<li>${esc(jobOf(s, o.jobId).title)} (due ${day(s, jobOf(s, o.jobId).deadline)}): ${esc(o.reasons.join('; '))}</li>`).join('') + '</ul>';
   }
+  if (p.reviewerSuggestions.length) {
+    h += '<div style="margin-top:8px"><b>Change the Reviewer?</b> <span class="muted">(the current Reviewer can\'t QC it in time without moving their own work)</span><table class="decisions">' +
+      p.reviewerSuggestions.map((r) => `<tr><td>${esc(jobOf(s, r.jobId).title)} <span class="muted">Reviewer ${name(r.from)}</span></td><td>` +
+        (r.to ? `<button data-reviewer="${r.jobId}" data-val="${r.to}">Make ${name(r.to)} the Reviewer</button> <span class="muted">QC done ${day(s, r.qcFinish)}</span>` : '<span class="muted">No one with the Skill has time</span>') +
+        '</td></tr>').join('') + '</table></div>';
+  }
+  const ot = Object.entries(overtimeTotals(s));
+  if (ot.length) h += '<div style="margin-top:6px"><b>Overtime for payment:</b> ' + ot.map(([id, hrs]) => `${name(id)} ${fmt(hrs)}h`).join(' · ') + '</div>';
   if (p.notes.length) h += '<ul>' + p.notes.map((n) => `<li>${esc(n)}</li>`).join('') + '</ul>';
   h += '<div class="actions"><button class="primary" data-act="approve">Lead approves</button><button data-act="reject">Lead rejects</button></div></div>';
   return h;
@@ -276,7 +300,8 @@ function renderGrid() {
       }
       const used = xs.reduce((t, a) => t + a.hours, 0);
       const int = s.interruptions[d.id]?.[i];
-      h += `<td class="cell ${changed ? 'changed' : ''}"><div class="cap"><span>${fmt(used)} / ${fmt(cap)}h</span>${int ? `<span class="int">−${fmt(int)}h interruption</span>` : ''}</div>`;
+      const ot = overtimeOn(s, d.id, i);
+      h += `<td class="cell ${changed ? 'changed' : ''}"><div class="cap"><span>${fmt(used)} / ${fmt(cap)}h</span>${int ? `<span class="int">−${fmt(int)}h interruption</span>` : ''}${ot ? `<span class="ot">+${fmt(ot)}h overtime</span>` : ''}</div>`;
       for (const a of xs) {
         const j = jobOf(s, a.jobId);
         const o = outcomes.get(a.jobId);
@@ -345,6 +370,12 @@ document.addEventListener('click', (e) => {
   }
   if (b.dataset.rule) { setRule({ [b.dataset.rule]: JSON.parse(b.dataset.val) }); return render(); }
   if (b.dataset.decide) { decide(b.dataset.decide, b.dataset.val); return render(); }
+  if (b.dataset.reviewer) {
+    const j = jobOf(ui.current, b.dataset.reviewer) || jobOf(ui.pending.proposal.schedule, b.dataset.reviewer);
+    leadAction({ do: 'reviewer', jobId: b.dataset.reviewer, reviewerId: b.dataset.val }, `Lead made ${designerOf(ui.current, b.dataset.val).name} the Reviewer of "${j.title}".`);
+    ui.walk = null;
+    return render();
+  }
   if (b.dataset.view) { ui.view = b.dataset.view; return renderMain(); }
   const act = b.dataset.act;
   const s = ui.current;
@@ -366,12 +397,19 @@ document.addEventListener('click', (e) => {
     doChange({ type: 'peer-review', jobId: val('pr-job') }, `"${jobOf(s, val('pr-job')).title}" reached peer review QC.`);
   } else if (act === 'rework') {
     doChange({ type: 'rework', jobId: val('rw-job'), hours: Number(val('rw-h')) }, `"${jobOf(s, val('rw-job')).title}" failed QC.`);
+  } else if (act === 'overtime') {
+    leadAction({ do: 'overtime', overtime: { designerId: val('ot-who'), day: Number(val('ot-day')), hours: Number(val('ot-h')) } },
+      `Lead approved ${val('ot-h')}h Overtime for ${designerOf(s, val('ot-who')).name}.`);
+  } else if (act === 'reviewer') {
+    if (val('rv-who') === jobOf(s, val('rv-job')).designerId) { ui.msg = 'A Designer can\'t review their own Job.'; return render(); }
+    leadAction({ do: 'reviewer', jobId: val('rv-job'), reviewerId: val('rv-who') },
+      `Lead made ${designerOf(s, val('rv-who')).name} the Reviewer of "${jobOf(s, val('rv-job')).title}".`);
   } else if (act === 'replan') doChange({ type: 'replan' }, 'Re-plan the whole team with the current rules.');
   else if (act === 'reset') { ui = fresh({ ...defaultPolicies }); ui.walk = null; ui.msg = 'Team reset.'; }
   else if (act === 'approve') approve();
   else if (act === 'reject') reject();
   else return;
-  if (ui.walk && ['urgent', 'interruption', 'leave', 'holiday', 'peer', 'rework', 'replan', 'approve', 'reject'].includes(act)) {
+  if (ui.walk && ['urgent', 'interruption', 'leave', 'holiday', 'peer', 'rework', 'overtime', 'reviewer', 'replan', 'approve', 'reject'].includes(act)) {
     // a free-play action, or approving outside the step list, takes you off the walkthrough's script
     const sc = scenarios.find((x) => x.id === ui.walk.id);
     const expected = sc.steps[ui.walk.next];

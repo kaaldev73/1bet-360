@@ -53,6 +53,7 @@ export interface Schedule {
   today: Day;
   leave: Record<string, Day[]>;
   interruptions: Record<string, Record<number, number>>; // designer -> day -> hours
+  overtime: Record<string, Record<number, number>>; // designer -> day -> Overtime hours the Lead approved
   allocations: Allocation[];
 }
 
@@ -67,6 +68,7 @@ export interface Policies {
   qcFraction: number;
   scope: 'designer' | 'division' | 'any-division'; // Q5
   rework: 'queue' | 'front' | 'unplanned'; // Q6
+  ripple: 'everyone' | 'touched-only'; // decided: a reflow should leave alone Designers it doesn't need to touch
 }
 
 export const defaultPolicies: Policies = {
@@ -79,18 +81,33 @@ export const defaultPolicies: Policies = {
   qcFraction: 0.15,
   scope: 'division',
   rework: 'queue',
+  ripple: 'everyone', // the walkthroughs 1 to 7 were narrated with this; the decision is 'touched-only'
 };
 
 export type LeaveDecision = 'critical' | 'held';
 
-export type Change =
+// Any change can carry Reviewer changes and Overtime the Lead approves alongside it (decided: the Lead
+// may change a Reviewer based on availability). 'change-reviewer' and 'overtime' are the same things on their own.
+export type Change = (
   | { type: 'replan' }
   | { type: 'urgent-job'; job: Job }
   | { type: 'interruption'; designerId: string; day: Day; hours: number }
+  | ({ type: 'overtime' } & Overtime)
   | { type: 'holiday'; office: string; day: Day }
   | { type: 'leave'; designerId: string; from: Day; to: Day; decisions?: Record<string, LeaveDecision> }
   | { type: 'rework'; jobId: string; hours: number }
-  | { type: 'peer-review'; jobId: string };
+  | { type: 'peer-review'; jobId: string }
+  | { type: 'change-reviewer'; jobId: string; reviewerId: string }
+) & {
+  reviewers?: Record<string, string>; // jobId -> new Reviewer
+  overtime?: Overtime[];
+};
+
+export interface Overtime {
+  designerId: string;
+  day: Day;
+  hours: number;
+}
 
 export interface JobOutcome {
   jobId: string;
@@ -109,6 +126,15 @@ export interface JobChange {
   before: string;
   after: string;
   reassigned?: { from: string; to: string };
+  reviewer?: { from: string; to: string };
+}
+
+// When a Job is At-risk only because of its QC block, who could review it in time without moving anything.
+export interface ReviewerSuggestion {
+  jobId: string;
+  from: string;
+  to: string | null; // null: no one with the Skill can fit it before the deadline
+  qcFinish: Day | null;
 }
 
 export interface Proposal {
@@ -117,6 +143,7 @@ export interface Proposal {
   outcomes: JobOutcome[];
   changes: JobChange[];
   leaveDecisions: { jobId: string; suggested: LeaveDecision; decision: LeaveDecision }[];
+  reviewerSuggestions: ReviewerSuggestion[];
   notes: string[];
 }
 
@@ -143,12 +170,27 @@ export function jobOf(s: Schedule, id: string): Job {
   return s.jobs.find((j) => j.id === id)!;
 }
 
-// Production capacity on a day: zero on leave and regional holidays, reduced by Interruptions.
+// Production capacity on a day: zero on leave and regional holidays, reduced by Interruptions,
+// extended by approved Overtime.
 export function capacity(s: Schedule, designerId: string, day: Day): number {
   const d = designerOf(s, designerId);
   if ((s.leave[designerId] ?? []).includes(day)) return 0;
   if ((s.calendar.holidays[d.office] ?? []).includes(day)) return 0;
-  return Math.max(0, d.capacity - (s.interruptions[designerId]?.[day] ?? 0));
+  return Math.max(0, d.capacity - (s.interruptions[designerId]?.[day] ?? 0)) + overtimeOn(s, designerId, day);
+}
+
+export function overtimeOn(s: Schedule, designerId: string, day: Day): number {
+  return s.overtime?.[designerId]?.[day] ?? 0;
+}
+
+// Overtime hours per Designer across the window, for payment.
+export function overtimeTotals(s: Schedule): Record<string, number> {
+  const totals: Record<string, number> = {};
+  for (const [designerId, byDay] of Object.entries(s.overtime ?? {})) {
+    const t = Object.values(byDay).reduce((a, b) => a + b, 0);
+    if (t > EPS) totals[designerId] = t;
+  }
+  return totals;
 }
 
 function roundDown(x: number, step: number): number {
@@ -244,14 +286,27 @@ function placeJob(s: Schedule, ledger: Ledger, job: Job, p: Policies): { allocs:
   const allocs: Allocation[] = prod.pieces.map((pc) => ({
     jobId: job.id, designerId: job.designerId, day: pc.day, hours: pc.hours, kind: 'production' as const,
   }));
-  let brokeApart = !prod.keptTogether;
-  if (prod.left <= EPS) {
-    const qcStart = prod.pieces.length ? prod.pieces[prod.pieces.length - 1].day : start;
-    const qc = fill(s, ledger, job.reviewerId, qcHoursFor(job, p), qcStart, p);
-    brokeApart = brokeApart || !qc.keptTogether;
-    for (const pc of qc.pieces) allocs.push({ jobId: job.id, designerId: job.reviewerId, day: pc.day, hours: pc.hours, kind: 'qc' });
-  }
-  return { allocs, brokeApart };
+  if (prod.left > EPS) return { allocs, brokeApart: !prod.keptTogether };
+  const qc = placeQc(s, ledger, job, p, prod.pieces.length ? prod.pieces[prod.pieces.length - 1].day : start);
+  return { allocs: [...allocs, ...qc.allocs], brokeApart: !prod.keptTogether || qc.brokeApart };
+}
+
+function placeQc(s: Schedule, ledger: Ledger, job: Job, p: Policies, from: Day): { allocs: Allocation[]; brokeApart: boolean } {
+  const qc = fill(s, ledger, job.reviewerId, qcHoursFor(job, p), from, p);
+  const allocs = qc.pieces.map((pc) => ({ jobId: job.id, designerId: job.reviewerId, day: pc.day, hours: pc.hours, kind: 'qc' as const }));
+  return { allocs, brokeApart: !qc.keptTogether };
+}
+
+function ledgerOf(allocs: Allocation[]): Ledger {
+  const ledger: Ledger = new Map();
+  for (const a of allocs) ledger.set(key(a.designerId, a.day), (ledger.get(key(a.designerId, a.day)) ?? 0) + a.hours);
+  return ledger;
+}
+
+// The day a QC block may start: the day production finishes, or today if there is none left.
+function qcStartFor(s: Schedule, job: Job, allocs: Allocation[]): Day {
+  const prod = allocs.filter((a) => a.jobId === job.id && a.kind === 'production').map((a) => a.day);
+  return prod.length ? Math.max(...prod) : Math.max(s.today, job.heldUntil ?? 0);
 }
 
 // ---------- priority order (Q1, Q6) ----------
@@ -316,11 +371,143 @@ function score(outcomes: JobOutcome[]): number {
   return outcomes.reduce((t, o) => t + (o.atRisk ? 1000 : 0) + (o.qcFinish ?? o.finish ?? 0) * 0.01, 0);
 }
 
-function planAll(s: Schedule, p: Policies, baseline: Allocation[]): { allocs: Allocation[]; outcomes: JobOutcome[] } {
+// pulledIn: Designers outside the change whose own work had to move, and the At-risk Jobs that saved.
+type PulledIn = { designerId: string; forJobs: string[] };
+type Plan = { allocs: Allocation[]; outcomes: JobOutcome[]; pulledIn?: PulledIn[] };
+
+function planAll(s: Schedule, p: Policies, baseline: Allocation[]): Plan {
   const ledger: Ledger = new Map();
   const allocs: Allocation[] = [];
   for (const job of orderJobs(s, p, baseline)) allocs.push(...placeJob(s, ledger, job, p).allocs);
   return { allocs, outcomes: evaluate(s, allocs, p) };
+}
+
+// ---------- keeping the ripple small ----------
+
+// The Designers a change lands on directly. null means everyone.
+function touchedBy(s: Schedule, change: Change): Set<string> | null {
+  switch (change.type) {
+    case 'replan':
+      return null;
+    case 'urgent-job':
+      return new Set([change.job.designerId]);
+    case 'interruption':
+    case 'overtime':
+    case 'leave':
+      return new Set([change.designerId]);
+    case 'holiday':
+      return new Set(s.designers.filter((d) => d.office === change.office).map((d) => d.id));
+    case 'rework':
+    case 'peer-review':
+      return new Set([jobOf(s, change.jobId).designerId]);
+    case 'change-reviewer':
+      return new Set();
+  }
+}
+
+// Overtime extends the Designer's day, so their days are re-planned too.
+function touchedWith(s: Schedule, change: Change): Set<string> | null {
+  const touched = touchedBy(s, change);
+  if (!touched) return null;
+  for (const o of change.overtime ?? []) touched.add(o.designerId);
+  return touched;
+}
+
+// Re-plan only the touched Designers' days. Everyone else's work stays where it is. The only thing that
+// lands on an untouched Designer is a QC block or a reassigned Job, and only in their free time.
+function planTouched(s: Schedule, p: Policies, baseline: Allocation[], touched: Set<string>): Plan {
+  const active = new Set(s.jobs.filter(isActive).map((j) => j.id));
+  const was = (j: Job, kind: Allocation['kind']) => baseline.filter((a) => a.jobId === j.id && a.kind === kind);
+  // Re-planned in full: the Job is on a touched Designer, is new, or has been given to someone else.
+  const replan = new Set(
+    s.jobs
+      .filter((j) => active.has(j.id))
+      .filter((j) => touched.has(j.designerId) || !baseline.some((a) => a.jobId === j.id) || was(j, 'production').some((a) => a.designerId !== j.designerId))
+      .map((j) => j.id),
+  );
+  // Production stays put, but the QC block moves: its Reviewer is touched, or the Lead changed the Reviewer.
+  const qcOnly = new Set(
+    s.jobs
+      .filter((j) => active.has(j.id) && !replan.has(j.id))
+      .filter((j) => was(j, 'qc').some((a) => touched.has(a.designerId) || a.designerId !== j.reviewerId))
+      .map((j) => j.id),
+  );
+  const fixed = baseline.filter((a) => active.has(a.jobId) && !replan.has(a.jobId) && !(qcOnly.has(a.jobId) && a.kind === 'qc'));
+  const ledger = ledgerOf(fixed);
+  const allocs = [...fixed];
+  for (const job of orderJobs(s, p, baseline)) {
+    if (replan.has(job.id)) allocs.push(...placeJob(s, ledger, job, p).allocs);
+    else if (qcOnly.has(job.id)) allocs.push(...placeQc(s, ledger, job, p, qcStartFor(s, job, fixed)).allocs);
+  }
+  return { allocs, outcomes: evaluate(s, allocs, p) };
+}
+
+// "Try not to touch": freeze everyone else first. Then pull in one more Designer at a time, but only
+// if re-planning their days saves an At-risk Job (a QC block on a full Reviewer, or a Job handed to a full Designer).
+function planMinimal(s: Schedule, p: Policies, baseline: Allocation[], touched: Set<string>): Plan {
+  const inPlay = new Set(touched);
+  const pulledIn: PulledIn[] = [];
+  let best = planTouched(s, p, baseline, inPlay);
+  for (let i = 0; i < 4; i++) {
+    const risky = new Set(best.outcomes.filter((o) => o.atRisk && !o.held).map((o) => o.jobId));
+    const blockers = new Set(best.allocs.filter((a) => risky.has(a.jobId) && !inPlay.has(a.designerId)).map((a) => a.designerId));
+    for (const j of s.jobs) if (risky.has(j.id) && !inPlay.has(j.reviewerId)) blockers.add(j.reviewerId);
+    let pick: { id: string; plan: Plan } | null = null;
+    for (const id of blockers) {
+      const tried = planTouched(s, p, baseline, new Set([...inPlay, id]));
+      if (riskCount(tried.outcomes) < riskCount((pick ?? { plan: best }).plan.outcomes)) pick = { id, plan: tried };
+    }
+    if (!pick) break;
+    const saved = new Set(pick.plan.outcomes.filter((o) => !o.atRisk).map((o) => o.jobId));
+    inPlay.add(pick.id);
+    pulledIn.push({ designerId: pick.id, forJobs: [...risky].filter((id) => saved.has(id)) });
+    best = pick.plan;
+  }
+  return { ...best, pulledIn };
+}
+
+const riskCount = (outcomes: JobOutcome[]) => outcomes.filter((o) => o.atRisk).length;
+
+function plan(s: Schedule, p: Policies, baseline: Allocation[], touched: Set<string> | null): Plan {
+  return p.ripple === 'touched-only' && touched ? planMinimal(s, p, baseline, touched) : planAll(s, p, baseline);
+}
+
+// Comparing options: At-risk Jobs first, then how many other Designers had to be pulled in.
+const planScore = (r: Plan) => score(r.outcomes) + 5 * (r.pulledIn?.length ?? 0);
+
+// ---------- changing the Reviewer ----------
+
+// Someone else with the Job's Skill who can fit the QC block before the deadline, in free time only.
+// Prefers the producing Designer's own Division, then the earliest finish.
+export function suggestReviewer(s: Schedule, allocs: Allocation[], job: Job, p: Policies): { to: string; qcFinish: Day } | null {
+  const others = allocs.filter((a) => !(a.jobId === job.id && a.kind === 'qc'));
+  const from = qcStartFor(s, job, others);
+  const home = designerOf(s, job.designerId).division;
+  let best: { to: string; qcFinish: Day; sameDivision: boolean } | null = null;
+  for (const d of s.designers) {
+    if (d.id === job.designerId || d.id === job.reviewerId || !d.skills.includes(job.skill)) continue;
+    const qc = placeQc(s, ledgerOf(others), { ...job, reviewerId: d.id }, p, from).allocs;
+    if (!qc.length || qc.reduce((t, a) => t + a.hours, 0) < qcHoursFor(job, p) - EPS) continue;
+    const qcFinish = Math.max(...qc.map((a) => a.day));
+    if (qcFinish > job.deadline) continue;
+    const sameDivision = d.division === home;
+    if (!best || (sameDivision && !best.sameDivision) || (sameDivision === best.sameDivision && qcFinish < best.qcFinish)) {
+      best = { to: d.id, qcFinish, sameDivision };
+    }
+  }
+  return best && { to: best.to, qcFinish: best.qcFinish };
+}
+
+// Suggest a Reviewer change for Jobs that are At-risk only because of their QC block, and for Jobs whose
+// QC block was the reason a Reviewer's own work had to move (a new Reviewer would leave that Designer alone).
+function reviewerSuggestions(s: Schedule, allocs: Allocation[], outcomes: JobOutcome[], p: Policies, pulledIn: PulledIn[]): ReviewerSuggestion[] {
+  const late = outcomes.filter((o) => o.atRisk && !o.held && o.reasons.every((r) => r.startsWith('QC block'))).map((o) => o.jobId);
+  const pushedReviewer = pulledIn.flatMap((x) => x.forJobs.filter((id) => jobOf(s, id).reviewerId === x.designerId));
+  return [...new Set([...late, ...pushedReviewer])].map((jobId) => {
+    const job = jobOf(s, jobId);
+    const best = suggestReviewer(s, allocs, job, p);
+    return { jobId, from: job.reviewerId, to: best?.to ?? null, qcFinish: best?.qcFinish ?? null };
+  });
 }
 
 // ---------- moving Jobs to other Designers (Q5, Critical Jobs) ----------
@@ -343,12 +530,12 @@ function reassign(s: Schedule, jobId: string, to: string): Schedule {
   };
 }
 
-function bestHome(s: Schedule, job: Job, scope: Policies['scope'], p: Policies, baseline: Allocation[]) {
-  let best: { s: Schedule; plan: ReturnType<typeof planAll> } | null = null;
+function bestHome(s: Schedule, job: Job, scope: Policies['scope'], p: Policies, baseline: Allocation[], touched: Set<string> | null) {
+  let best: { s: Schedule; plan: Plan } | null = null;
   for (const c of candidates(s, job, scope)) {
     const s2 = reassign(s, job.id, c.id);
-    const plan = planAll(s2, p, baseline);
-    if (!best || score(plan.outcomes) < score(best.plan.outcomes)) best = { s: s2, plan };
+    const result = plan(s2, p, baseline, touched);
+    if (!best || planScore(result) < planScore(best.plan)) best = { s: s2, plan: result };
   }
   return best;
 }
@@ -381,8 +568,20 @@ export function proposeReflow(current: Schedule, change: Change, p: Policies): P
   let leaveDecisions: Proposal['leaveDecisions'] = [];
   const criticalJobs: string[] = [];
 
+  const swaps: Record<string, string> = { ...change.reviewers };
+  if (change.type === 'change-reviewer') swaps[change.jobId] = change.reviewerId;
+
+  const overtime = [...(change.overtime ?? []), ...(change.type === 'overtime' ? [change] : [])];
+  for (const o of overtime) {
+    const byDay = ((next.overtime ??= {})[o.designerId] ??= {});
+    byDay[o.day] = (byDay[o.day] ?? 0) + o.hours;
+    notes.push(`${designerOf(next, o.designerId).name} works ${fmt(o.hours)}h Overtime on ${next.calendar.days[o.day]}. It is recorded for payment.`);
+  }
+
   switch (change.type) {
     case 'replan':
+    case 'change-reviewer':
+    case 'overtime':
       break;
     case 'urgent-job':
       next.jobs.push({ ...change.job, urgent: true });
@@ -434,66 +633,98 @@ export function proposeReflow(current: Schedule, change: Change, p: Policies): P
         (a) => a.kind === 'qc' && a.designerId === change.designerId && a.day >= change.from && a.day <= change.to,
       );
       for (const jobId of new Set(reviewing.map((a) => a.jobId))) {
-        notes.push(`${designerOf(current, change.designerId).name} was due to QC "${jobOf(current, jobId).title}" while away. The QC block waits for them; the Lead may want to change the Reviewer.`);
+        if (swaps[jobId]) continue;
+        notes.push(`${designerOf(current, change.designerId).name} was due to QC "${jobOf(current, jobId).title}" while away. The QC block waits for them unless the Lead changes the Reviewer.`);
       }
       break;
     }
   }
 
+  // Reviewer changes go last, so they can name a Job the change has just added.
+  const reviewerChanged: string[] = [];
+  for (const [jobId, reviewerId] of Object.entries(swaps)) {
+    const j = jobOf(next, jobId);
+    if (reviewerId === j.designerId) {
+      notes.push(`${designerOf(next, reviewerId).name} can't review "${j.title}": it's their own Job.`);
+      continue;
+    }
+    j.reviewerId = reviewerId;
+    reviewerChanged.push(jobId);
+  }
+
   // 1. Does the change fit without moving anything already planned?
-  if (change.type !== 'replan' && change.type !== 'leave') {
-    const fitted = fitInPlace(current, next, changedJobIds, p);
+  // Overtime on its own is only worth approving if work moves into it, so it goes straight to a reflow.
+  if (change.type !== 'replan' && change.type !== 'leave' && change.type !== 'overtime') {
+    const fitted = fitInPlace(current, next, changedJobIds, reviewerChanged, p);
     if (fitted) {
       next.allocations = fitted;
       return finish('fits', next, current, p, notes, leaveDecisions);
     }
   }
 
-  // 2. Reflow: re-plan everyone in priority order.
+  // 2. Reflow: re-plan in priority order, everyone or only the touched Designers.
   const baseline = current.allocations;
+  const touched = touchedWith(current, change);
   for (const jobId of criticalJobs) {
     const scope = p.scope === 'designer' ? 'division' : p.scope; // a Critical Job must go to someone
-    const best = bestHome(next, jobOf(next, jobId), scope, p, baseline);
+    const job = jobOf(next, jobId);
+    const best = bestHome(next, job, scope, p, baseline, touched);
     if (best) next = best.s;
-    else notes.push(`No one with the "${jobOf(next, jobId).skill}" skill is available to take Critical Job "${jobOf(next, jobId).title}".`);
+    else {
+      const reviewer = designerOf(next, job.reviewerId);
+      const hint = reviewer.skills.includes(job.skill) && (scope === 'any-division' || reviewer.division === designerOf(next, job.designerId).division)
+        ? ` ${reviewer.name} has it but is its Reviewer; changing the Reviewer would free ${reviewer.name} to take it.`
+        : '';
+      notes.push(`No one with the "${job.skill}" skill is available to take Critical Job "${job.title}".${hint}`);
+    }
   }
-  let plan = planAll(next, p, baseline);
+  let result = plan(next, p, baseline, touched);
 
   // 3. Suggest moving At-risk Jobs to other Designers, if the scope allows it.
   if (p.scope !== 'designer') {
     for (let i = 0; i < 6; i++) {
-      let improved: { s: Schedule; plan: ReturnType<typeof planAll> } | null = null;
-      for (const o of plan.outcomes.filter((o) => o.atRisk && !o.held)) {
+      let improved: { s: Schedule; plan: Plan } | null = null;
+      for (const o of result.outcomes.filter((o) => o.atRisk && !o.held)) {
         const job = jobOf(next, o.jobId);
         if (job.status !== 'accepted') continue; // don't hand over half-finished files or Jobs in QC
-        const best = bestHome(next, job, p.scope, p, baseline);
-        if (best && score(best.plan.outcomes) < score((improved ?? { plan }).plan.outcomes)) improved = best;
+        const best = bestHome(next, job, p.scope, p, baseline, touched);
+        if (best && planScore(best.plan) < planScore((improved ?? { plan: result }).plan)) improved = best;
       }
       if (!improved) break;
       next = improved.s;
-      plan = improved.plan;
+      result = improved.plan;
     }
   }
-  next.allocations = plan.allocs;
-  return finish('reflow', next, current, p, notes, leaveDecisions);
+  next.allocations = result.allocs;
+  for (const x of result.pulledIn ?? []) {
+    const jobs = x.forJobs.map((id) => `"${jobOf(next, id).title}"`).join(', ');
+    notes.push(`${designerOf(next, x.designerId).name}'s own work had to move too, to keep ${jobs} on time.`);
+  }
+  return finish('reflow', next, current, p, notes, leaveDecisions, result.pulledIn ?? []);
 }
 
-function fitInPlace(current: Schedule, next: Schedule, changedJobIds: string[], p: Policies): Allocation[] | null {
-  const kept = current.allocations.filter((a) => !changedJobIds.includes(a.jobId));
-  const ledger: Ledger = new Map();
-  for (const a of kept) ledger.set(key(a.designerId, a.day), (ledger.get(key(a.designerId, a.day)) ?? 0) + a.hours);
+// Changed Jobs are placed again in full; Jobs whose Reviewer changed only get a new QC block.
+function fitInPlace(current: Schedule, next: Schedule, changedJobIds: string[], reviewerChanged: string[], p: Policies): Allocation[] | null {
+  const qcOnly = reviewerChanged.filter((id) => !changedJobIds.includes(id));
+  const kept = current.allocations.filter((a) => !changedJobIds.includes(a.jobId) && !(qcOnly.includes(a.jobId) && a.kind === 'qc'));
+  const ledger = ledgerOf(kept);
   for (const [k, used] of ledger) {
     const [designerId, day] = k.split('|');
     if (used > capacity(next, designerId, Number(day)) + EPS) return null;
   }
   const added: Allocation[] = [];
-  for (const job of orderJobs(next, p, current.allocations).filter((j) => changedJobIds.includes(j.id))) {
-    const placed = placeJob(next, ledger, job, p);
+  for (const job of orderJobs(next, p, current.allocations)) {
+    const placed = changedJobIds.includes(job.id)
+      ? placeJob(next, ledger, job, p)
+      : qcOnly.includes(job.id)
+        ? placeQc(next, ledger, job, p, qcStartFor(next, job, kept))
+        : null;
+    if (!placed) continue;
     if (placed.brokeApart) return null;
     added.push(...placed.allocs);
   }
   const all = [...kept, ...added];
-  const outcomes = evaluate(next, all, p).filter((o) => changedJobIds.includes(o.jobId));
+  const outcomes = evaluate(next, all, p).filter((o) => changedJobIds.includes(o.jobId) || qcOnly.includes(o.jobId));
   return outcomes.some((o) => o.atRisk) ? null : all;
 }
 
@@ -504,6 +735,7 @@ function finish(
   p: Policies,
   notes: string[],
   leaveDecisions: Proposal['leaveDecisions'],
+  pulledIn: PulledIn[] = [],
 ): Proposal {
   const changes: JobChange[] = [];
   for (const job of next.jobs.filter(isActive)) {
@@ -512,16 +744,20 @@ function finish(
     const a = describePlan(next, job.id);
     const from = before ? before.designerId : job.reassignedFrom;
     const moved = from !== undefined && from !== job.designerId;
-    if (a !== b || moved) {
+    const newReviewer = before !== undefined && before.reviewerId !== job.reviewerId;
+    if (a !== b || moved || newReviewer) {
       changes.push({
         jobId: job.id,
         before: b,
         after: a,
         reassigned: moved ? { from: from!, to: job.designerId } : undefined,
+        reviewer: newReviewer ? { from: before!.reviewerId, to: job.reviewerId } : undefined,
       });
     }
   }
-  return { kind, schedule: next, outcomes: evaluate(next, next.allocations, p), changes, leaveDecisions, notes };
+  const outcomes = evaluate(next, next.allocations, p);
+  const suggestions = reviewerSuggestions(next, next.allocations, outcomes, p, pulledIn);
+  return { kind, schedule: next, outcomes, changes, leaveDecisions, reviewerSuggestions: suggestions, notes };
 }
 
 export function describePlan(s: Schedule, jobId: string): string {

@@ -2,9 +2,9 @@
 // Usage: node prototype/reflow/cli.prototype.ts [scenario-id]
 
 import type { Policies, Proposal, Schedule } from './reflow.prototype.ts';
-import { capacity, defaultPolicies, designerOf, fmt, initialSchedule, jobOf, proposeReflow } from './reflow.prototype.ts';
+import { capacity, defaultPolicies, designerOf, fmt, initialSchedule, jobOf, overtimeOn, overtimeTotals, proposeReflow } from './reflow.prototype.ts';
 import { sampleTeam } from './sample-team.prototype.ts';
-import { scenarios } from './scenarios.prototype.ts';
+import { scenarios, withLeadAction } from './scenarios.prototype.ts';
 
 const DAYS_SHOWN = 10;
 
@@ -19,7 +19,8 @@ function grid(s: Schedule, highlight = new Set<string>()): string {
       const text = xs.map((a) => (a.kind === 'qc' ? 'qc' : '') + a.jobId + ':' + fmt(a.hours)).join(' ');
       const used = xs.reduce((t, a) => t + a.hours, 0);
       const mark = highlight.has(d.id + '|' + day) ? '*' : ' ';
-      return (mark + (text || '-') + ` ${fmt(cap - used)}free`).padEnd(18);
+      const ot = overtimeOn(s, d.id, day) ? ` +${fmt(overtimeOn(s, d.id, day))}OT` : '';
+      return (mark + (text || '-') + ` ${fmt(cap - used)}free${ot}`).padEnd(18);
     });
     lines.push(d.name.padEnd(9) + cells.join(''));
   }
@@ -37,7 +38,9 @@ function report(current: Schedule, prop: Proposal) {
   console.log(prop.kind === 'fits' ? '  -> Fits without moving anything already planned.' : '  -> Reflow proposal:');
   for (const c of prop.changes) {
     const title = jobOf(prop.schedule, c.jobId).title;
-    const moved = c.reassigned ? `  [reassigned ${designerOf(current, c.reassigned.from).name} -> ${designerOf(current, c.reassigned.to).name}]` : '';
+    const moved =
+      (c.reassigned ? `  [reassigned ${designerOf(current, c.reassigned.from).name} -> ${designerOf(current, c.reassigned.to).name}]` : '') +
+      (c.reviewer ? `  [Reviewer ${designerOf(current, c.reviewer.from).name} -> ${designerOf(current, c.reviewer.to).name}]` : '');
     console.log(`     ${c.jobId} ${title}${moved}\n        before: ${c.before}\n        after:  ${c.after}`);
   }
   for (const d of prop.leaveDecisions) console.log(`     Leave: ${d.jobId} suggested ${d.suggested}, Lead chose ${d.decision}`);
@@ -50,6 +53,12 @@ function report(current: Schedule, prop: Proposal) {
     ].filter(Boolean);
     console.log(`     ! ${o.jobId} ${j.title} (due ${prop.schedule.calendar.days[j.deadline]}): ${bits.join(' | ')}`);
   }
+  for (const r of prop.reviewerSuggestions) {
+    const s = prop.schedule;
+    console.log(`     Reviewer: ${jobOf(s, r.jobId).title} waits for ${designerOf(s, r.from).name}; ` +
+      (r.to ? `suggest ${designerOf(s, r.to).name} (QC done ${s.calendar.days[r.qcFinish!]})` : 'no one with the Skill can fit it in time'));
+  }
+  for (const [id, h] of Object.entries(overtimeTotals(prop.schedule))) console.log(`     Overtime for payment: ${designerOf(prop.schedule, id).name} ${fmt(h)}h`);
   for (const n of prop.notes) console.log('     note: ' + n);
   console.log(grid(prop.schedule, changedCells(current, prop.schedule)));
 }
@@ -71,6 +80,9 @@ for (const sc of scenarios.filter((s) => !only || s.id === only)) {
     } else if (step.do === 'decide' && pending?.change.type === 'leave') {
       pending.change = { ...pending.change, decisions: { ...pending.change.decisions, [step.jobId]: step.decision } };
       pending.proposal = proposeReflow(current, pending.change, rules);
+    } else if (step.do === 'reviewer' || step.do === 'overtime') {
+      const change = withLeadAction(pending?.change ?? null, step);
+      pending = { change, proposal: proposeReflow(current, change, rules) };
     } else if (step.do === 'approve' && pending) {
       current = pending.proposal.schedule;
       pending = null;
