@@ -3,10 +3,19 @@
   <control namespace="Onebet360" constructor="CapacityTimeline" version="0.0.1" display-name-key="Capacity timeline" description-key="Each Designer's working days: Production capacity and the Jobs planned on each day" control-type="virtual">
     <external-service-usage enabled="false"></external-service-usage>
     <property name="division" display-name-key="Division" description-key="Show only this Division. Leave empty to show every Division." of-type="SingleLine.Text" usage="input" required="false" />
+    <property name="source" display-name-key="Data source" description-key="Where the timeline's Designers, Jobs and plan come from" of-type="Enum" usage="input" required="true" default-value="dataverse">
+      <value name="dataverse" display-name-key="Dataverse" description-key="The ONEBET 360 tables in this environment">dataverse</value>
+      <value name="fixture" display-name-key="Sample team" description-key="The prototype's invented team, for trying the timeline out">fixture</value>
+    </property>
+    <property name="windowStart" display-name-key="First day" description-key="ISO date of the first day shown, such as 2026-11-02. Leave empty to start on this week's Monday." of-type="SingleLine.Text" usage="input" required="false" />
+    <property name="windowDays" display-name-key="Working days shown" description-key="How many working days to show. 15 when empty." of-type="Whole.None" usage="input" required="false" />
     <resources>
       <code path="index.ts" order="1" />
       <css path="ui/timeline.css" order="1" />
       <platform-library name="React" version="16.14.0" />
     </resources>
+    <feature-usage>
+      <uses-feature name="WebAPI" required="true" />
+    </feature-usage>
   </control>
 </manifest>

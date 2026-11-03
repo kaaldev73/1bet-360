@@ -5,7 +5,7 @@ The ONEBET 360 capacity timeline, per ADR 0001 and `.scratch/capacity-timeline/s
 | Module | What it is |
 | --- | --- |
 | `engine/` | The planning engine. Pure: no Dataverse, React, clock or I/O. `index.ts` is its whole public interface; tests live at that seam only. |
-| `adapter/` | Where the `Schedule` comes from. `fixtureAdapter` serves the sample team; a Dataverse adapter comes next. No planning logic. |
+| `adapter/` | Where the `Schedule` comes from. `fixtureAdapter` serves the sample team; `adapter/dataverse/` reads the ONEBET 360 tables. No planning logic. |
 | `ui/` | The React timeline. Renders what the engine returns; no planning logic. |
 
 `fixtures/sample-team.ts` is the prototype's invented team (8 Designers, 4 Divisions, 23 Jobs, 15 working days from Mon 2 Nov 2026), shared by the engine tests and the fixture adapter.
@@ -20,4 +20,12 @@ npm run build       # lint, then bundle into out/controls
 npm start           # build output in the PCF local test harness at http://localhost:8181
 ```
 
+The component's `source` input picks the data: **Dataverse** (the default, for the model-driven app) or **Sample team**. In the harness, choose Sample team, since the harness has no Dataverse behind it. `windowStart` and `windowDays` set the working days shown: this week's Monday and 15 days when empty.
+
 The harness fills the `division` input with a placeholder; clear it, or type a Division name such as `Global`, to filter.
+
+## Dataverse adapter
+
+`adapter/dataverse/schema.ts` is the reference for the tables the timeline reads (publisher prefix `obt_`): Designer, Skill, the Designer–Skill intersect, Job, Planned allocation, Leave, Regional public holiday and Interruption, with their columns and choice values. The adapter loads only Jobs that are accepted or in work in progress, along with their production allocations, and trims leave, holidays, Interruptions and allocations to the window. Deadlines keep their real working-day position, even outside the window.
+
+`scheduleToRows` is the inverse mapping, and `seed.ts` uses it to build the sample team as rows. The round-trip tests in `dataverse.test.ts` load those rows through an in-memory fake and get back the same Schedule that the fixture adapter serves.
