@@ -1,29 +1,34 @@
 import { describe, expect, it } from 'vitest';
 import { defaultSettings, proposeReflow } from '../../engine';
-import type { Change, Job, Schedule } from '../../engine';
+import type { Change, Job, PlanningSettings, Schedule } from '../../engine';
 import { fixtureAdapter } from '../fixture';
 import { dataverseAdapter, scheduleToRows } from './index';
 import type { PlanningWindow } from './index';
 import { sampleTeamSeed, SAMPLE_WINDOW } from './seed';
-import { ALLOCATION_KIND, JOB_STATUS, PROPOSAL_DECISION, PROPOSAL_KIND } from './schema';
-import type { DesignerRow, JobRow, RowCreate, RowDelete, Rows, RowStore, RowWrite, Table } from './schema';
+import { ALLOCATION_KIND, JOB_STATUS, PRIORITY, PROPOSAL_DECISION, PROPOSAL_KIND, SPLIT_STEP } from './schema';
+import type {
+  DesignerRow, JobRow, PlanningSettingsRow, RowCreate, RowDelete, Rows, RowStore, RowWrite, Table, Tables,
+} from './schema';
+
+type SettingsRows = { obt_planningsettings: PlanningSettingsRow[] };
 
 // An in-memory stand-in for Dataverse: hands back the rows it was given, as changed by the commits since.
 // Each commit is kept, so tests can see what was written and in how many operations.
 type FakeDataverse = RowStore & { commits: RowWrite[][] };
-const fakeDataverse = (given: Partial<Rows>): FakeDataverse => {
+const fakeDataverse = (given: Partial<Rows & SettingsRows>): FakeDataverse => {
   const rows: Partial<Record<string, object[]>> = structuredClone(given);
   const id = (table: string, row: object) => (row as Record<string, unknown>)[`${table}id`];
   const commits: RowWrite[][] = [];
   return {
     commits,
     async rows<T extends Table>(table: T) {
-      return (rows[table] ?? []) as unknown as Rows[T];
+      return (rows[table] ?? []) as unknown as Tables[T][];
     },
     async commit(writes) {
       commits.push(writes);
       for (const w of writes) {
         if ('row' in w) (rows[w.table] ??= []).push(w.row);
+        else if ('update' in w) rows[w.table] = (rows[w.table] ?? []).map((r) => (id(w.table, r) === w.id ? { ...r, ...w.update } : r));
         else rows[w.table] = (rows[w.table] ?? []).filter((r) => id(w.table, r) !== w.id);
       }
     },
@@ -31,7 +36,7 @@ const fakeDataverse = (given: Partial<Rows>): FakeDataverse => {
 };
 
 const creates = (writes: RowWrite[]) => writes.filter((w): w is RowCreate => 'row' in w);
-const deletes = (writes: RowWrite[]) => writes.filter((w): w is RowDelete => !('row' in w));
+const deletes = (writes: RowWrite[]) => writes.filter((w): w is RowDelete => !('row' in w) && !('update' in w));
 // Loading gives back rows in store order, so plans are compared piece by piece in a fixed order.
 const byPiece = (s: Schedule): Schedule => ({
   ...s,
@@ -198,6 +203,71 @@ describe('Dataverse adapter', () => {
     await expect(adapterOver(unknownKind, window).load()).rejects.toThrow('Planned allocation "a1" has an unknown kind');
   });
 
+  describe('Planning settings', () => {
+    const settingsRow = (more: Partial<PlanningSettingsRow> = {}): PlanningSettingsRow => ({
+      obt_planningsettingsid: 'ps1', obt_name: 'Design Capability', obt_priority: PRIORITY['keep-order'],
+      obt_preemptinprogress: true, obt_splitstep: SPLIT_STEP.whole, obt_contiguous: true, ...more,
+    });
+
+    it('loads the one Planning settings record for the Design Capability', async () => {
+      const adapter = adapterOver(fakeDataverse({ obt_planningsettings: [settingsRow()] }), window);
+
+      expect(await adapter.loadSettings()).toEqual({ priority: 'keep-order', preemptInProgress: true, step: 1, contiguous: true });
+    });
+
+    it('uses the defaults when there is no record yet, or a column is blank', async () => {
+      expect(await adapterOver(fakeDataverse({}), window).loadSettings()).toEqual(defaultSettings);
+      const blank = settingsRow({ obt_priority: null, obt_preemptinprogress: null, obt_splitstep: null, obt_contiguous: null });
+      expect(await adapterOver(fakeDataverse({ obt_planningsettings: [blank] }), window).loadSettings()).toEqual(defaultSettings);
+    });
+
+    it('reads every split granularity', async () => {
+      const step = async (value: number) =>
+        (await adapterOver(fakeDataverse({ obt_planningsettings: [settingsRow({ obt_splitstep: value })] }), window).loadSettings()).step;
+
+      expect([await step(SPLIT_STEP.half), await step(SPLIT_STEP.whole), await step(SPLIT_STEP.any)]).toEqual([0.5, 1, 0]);
+    });
+
+    it('refuses more than one record, or a choice it does not know, rather than plan with the wrong rules', async () => {
+      const two = fakeDataverse({ obt_planningsettings: [settingsRow(), settingsRow({ obt_planningsettingsid: 'ps2' })] });
+      await expect(adapterOver(two, window).loadSettings()).rejects.toThrow('There is more than one Planning settings record');
+      const odd = fakeDataverse({ obt_planningsettings: [settingsRow({ obt_priority: 7 })] });
+      await expect(adapterOver(odd, window).loadSettings()).rejects.toThrow('Planning settings has an unknown priority order');
+    });
+
+    it('saves a Lead\'s settings onto the existing record, in one commit', async () => {
+      const store = fakeDataverse({ obt_planningsettings: [settingsRow()] });
+      const adapter = adapterOver(store, window);
+      const settings = { ...defaultSettings, step: 0 as const };
+
+      await adapter.saveSettings(settings);
+
+      expect(store.commits).toEqual([[{
+        table: 'obt_planningsettings',
+        id: 'ps1',
+        update: { obt_priority: PRIORITY.deadline, obt_preemptinprogress: false, obt_splitstep: SPLIT_STEP.any, obt_contiguous: false },
+      }]]);
+      expect(await adapter.loadSettings()).toEqual(settings);
+    });
+
+    it('creates the record the first time a Lead saves settings', async () => {
+      const store = fakeDataverse({});
+      const adapter = dataverseAdapter(store, window, { newId: () => 'new-1' });
+      const settings: PlanningSettings = { priority: 'keep-order', preemptInProgress: false, step: 0.5, contiguous: true };
+
+      await adapter.saveSettings(settings);
+
+      expect(creates(store.commits[0])).toEqual([{
+        table: 'obt_planningsettings',
+        row: {
+          obt_planningsettingsid: 'new-1', obt_name: 'Design Capability', obt_priority: PRIORITY['keep-order'],
+          obt_preemptinprogress: false, obt_splitstep: SPLIT_STEP.half, obt_contiguous: true,
+        },
+      }]);
+      expect(await adapter.loadSettings()).toEqual(settings);
+    });
+  });
+
   describe('round trip', () => {
     const load = (rows: Rows, w = window) => adapterOver(fakeDataverse(rows), w).load();
 
@@ -243,7 +313,7 @@ describe('Dataverse adapter', () => {
       const proposal = proposeReflow(await adapter.load(), change, defaultSettings);
       expect(proposal.kind).toBe('fits');
 
-      await adapter.confirm({ change, settings: defaultSettings, proposal });
+      await adapter.confirm({ change, proposal });
 
       expect(store.commits).toHaveLength(1);
       expect(store.commits[0].map((w) => w.table)).toEqual(['obt_job', 'obt_plannedallocation', 'obt_plannedallocation', 'obt_reflowproposal']);
@@ -258,7 +328,7 @@ describe('Dataverse adapter', () => {
       const change = urgent();
       const proposal = proposeReflow(await adapter.load(), change, defaultSettings);
 
-      await adapter.confirm({ change, settings: defaultSettings, proposal });
+      await adapter.confirm({ change, proposal });
 
       expect(creates(store.commits[0])[3].row).toEqual({
         obt_reflowproposalid: 'new-3',
@@ -287,7 +357,7 @@ describe('Dataverse adapter', () => {
       const proposal = proposeReflow(await adapter.load(), change, defaultSettings);
       expect(proposal.kind).toBe('reflow');
 
-      await adapter.confirm({ change, settings: defaultSettings, proposal });
+      await adapter.confirm({ change, proposal });
 
       expect(store.commits).toHaveLength(1);
       const writes = store.commits[0];
@@ -308,7 +378,7 @@ describe('Dataverse adapter', () => {
       const change = keynote();
       const proposal = proposeReflow(await adapter.load(), change, defaultSettings);
 
-      await adapter.confirm({ change, settings: defaultSettings, proposal });
+      await adapter.confirm({ change, proposal });
 
       const audit = creates(store.commits[0]).find((w) => w.table === 'obt_reflowproposal')!.row;
       expect(audit).toMatchObject({
@@ -331,7 +401,7 @@ describe('Dataverse adapter', () => {
       const before = await adapter.load();
       const proposal = proposeReflow(before, change, defaultSettings);
 
-      await adapter.reject({ change, settings: defaultSettings, proposal });
+      await adapter.reject({ change, proposal });
 
       expect(store.commits).toHaveLength(1);
       expect(store.commits[0].map((w) => w.table)).toEqual(['obt_reflowproposal']);
@@ -349,7 +419,7 @@ describe('Dataverse adapter', () => {
       await store.commit([{ table: 'obt_plannedallocation', id: 'J3-qc-chitra-5' }]);
       const changed = await adapter.load();
 
-      await expect(adapter.confirm({ change, settings: defaultSettings, proposal })).rejects.toThrow(
+      await expect(adapter.confirm({ change, proposal })).rejects.toThrow(
         'The plan for "Annual report spreads" has changed since this proposal was built. Build it again.',
       );
       expect(store.commits).toHaveLength(1);

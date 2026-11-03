@@ -1,12 +1,13 @@
 // The Dataverse adapter: turns ONEBET 360 rows into the engine's Schedule, and a Schedule back into rows.
 // It holds no planning rules: it reads the plan the Lead last approved and never re-plans it.
 
-import type { Allocation, Change, Day, Designer, Job, Schedule } from '../../engine';
+import { defaultSettings } from '../../engine';
+import type { Allocation, Change, Day, Designer, Job, PlanningSettings, Schedule } from '../../engine';
 import type { Confirmation, ScheduleAdapter } from '../index';
 import { dateOfDay, dayOfDate, isWorkingDate, windowDays } from './calendar';
 import type { PlanningWindow } from './calendar';
-import { ALLOCATION_KIND, DIVISION, JOB_STATUS, PROPOSAL_DECISION, PROPOSAL_KIND, TABLES } from './schema';
-import type { JobRow, PlannedAllocationRow, ReflowProposalRow, Rows, RowStore, RowWrite } from './schema';
+import { ALLOCATION_KIND, DIVISION, JOB_STATUS, PRIORITY, PROPOSAL_DECISION, PROPOSAL_KIND, SPLIT_STEP, TABLES } from './schema';
+import type { JobRow, PlannedAllocationRow, PlanningSettingsRow, ReflowProposalRow, Rows, RowStore, RowWrite } from './schema';
 
 export type { PlanningWindow } from './calendar';
 export type { RowSink, RowSource, RowStore } from './schema';
@@ -21,6 +22,12 @@ const DEFAULT_PRODUCTION_CAPACITY = 7;
 const KIND_OF = new Map<number, Allocation['kind']>(Object.entries(ALLOCATION_KIND).map(([kind, value]) => [value, kind as Allocation['kind']]));
 // Only Jobs still in production are planned, with their QC blocks. Jobs already in peer review QC wait for ticket 12.
 const PRODUCTION_STATUSES = new Set<number>([JOB_STATUS.accepted, JOB_STATUS.workInProgress]);
+const SETTINGS_NAME = 'Design Capability'; // the pilot keeps one Planning settings record for the whole Capability
+const STEPS: [PlanningSettings['step'], number][] = [[0.5, SPLIT_STEP.half], [1, SPLIT_STEP.whole], [0, SPLIT_STEP.any]];
+const STEP_OF = new Map(STEPS.map(([step, value]) => [value, step]));
+const STEP_VALUE = new Map(STEPS);
+const PRIORITY_OF = new Map<number, PlanningSettings['priority']>(
+  Object.entries(PRIORITY).map(([priority, value]) => [value, priority as PlanningSettings['priority']]));
 
 export function dataverseAdapter(store: RowStore, window: PlanningWindow, options: DataverseOptions = {}): ScheduleAdapter {
   const { newId = () => crypto.randomUUID() } = options;
@@ -71,6 +78,48 @@ export function dataverseAdapter(store: RowStore, window: PlanningWindow, option
     async reject(confirmation) {
       await store.commit([{ table: 'obt_reflowproposal', row: proposalRow(confirmation, window, newId(), 'rejected', []) }]);
     },
+
+    async loadSettings() {
+      const record = await settingsRecord(store);
+      return record ? rowToSettings(record) : defaultSettings;
+    },
+
+    async saveSettings(settings) {
+      const record = await settingsRecord(store);
+      const columns = settingsColumns(settings);
+      await store.commit([record
+        ? { table: 'obt_planningsettings', id: record.obt_planningsettingsid, update: columns }
+        : { table: 'obt_planningsettings', row: { obt_planningsettingsid: newId(), obt_name: SETTINGS_NAME, ...columns } }]);
+    },
+  };
+}
+
+// The one Planning settings record, if a Lead has saved one.
+async function settingsRecord(store: RowStore): Promise<PlanningSettingsRow | null> {
+  const rows = await store.rows('obt_planningsettings');
+  if (rows.length > 1) throw new Error('There is more than one Planning settings record. Delete all but one.');
+  return rows[0] ?? null;
+}
+
+function rowToSettings(r: PlanningSettingsRow): PlanningSettings {
+  return {
+    priority: r.obt_priority === null
+      ? defaultSettings.priority
+      : known(PRIORITY_OF.get(r.obt_priority), 'Planning settings has an unknown priority order'),
+    preemptInProgress: r.obt_preemptinprogress ?? defaultSettings.preemptInProgress,
+    step: r.obt_splitstep === null
+      ? defaultSettings.step
+      : known(STEP_OF.get(r.obt_splitstep), 'Planning settings has an unknown split granularity'),
+    contiguous: r.obt_contiguous ?? defaultSettings.contiguous,
+  };
+}
+
+function settingsColumns(s: PlanningSettings): Omit<PlanningSettingsRow, 'obt_planningsettingsid' | 'obt_name'> {
+  return {
+    obt_priority: PRIORITY[s.priority],
+    obt_preemptinprogress: s.preemptInProgress,
+    obt_splitstep: STEP_VALUE.get(s.step)!,
+    obt_contiguous: s.contiguous,
   };
 }
 
@@ -236,7 +285,7 @@ function allocationRow(a: Allocation, window: PlanningWindow, id: string): Plann
 const NAME_LENGTH = 100; // a primary name column's default maximum
 
 function proposalRow(
-  { change, settings, proposal }: Confirmation,
+  { change, proposal }: Confirmation,
   window: PlanningWindow,
   id: string,
   decision: keyof typeof PROPOSAL_DECISION,
@@ -262,7 +311,7 @@ function proposalRow(
     obt_kind: PROPOSAL_KIND[proposal.kind],
     obt_decision: PROPOSAL_DECISION[decision],
     obt_change: JSON.stringify(change),
-    obt_settings: JSON.stringify(settings),
+    obt_settings: JSON.stringify(proposal.settings),
     obt_summary: [...lines, ...proposal.notes].join('\n'),
     obt_changeddesigners: JSON.stringify(changedDesigners),
   };

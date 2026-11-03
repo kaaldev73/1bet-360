@@ -1,7 +1,7 @@
 import * as React from 'react';
 import type { Confirmation, ScheduleAdapter } from '../adapter';
-import { capacityOf, defaultSettings, outcomesOf, proposeReflow, qcBlockHours, utilization } from '../engine';
-import type { Allocation, AtRiskReason, Change, Day, Designer, Job, JobOutcome, Schedule } from '../engine';
+import { capacityOf, outcomesOf, proposeReflow, qcBlockHours, utilization } from '../engine';
+import type { Allocation, AtRiskReason, Change, Day, Designer, Job, JobOutcome, PlanningSettings, Schedule } from '../engine';
 
 // Renders the schedule and proposals, and collects changes from the Lead. Every number shown comes from
 // the engine; nothing here plans.
@@ -16,6 +16,8 @@ type Pending = Confirmation;
 
 export function Timeline({ adapter, division }: TimelineProps): React.ReactElement {
   const [schedule, setSchedule] = React.useState<Schedule | null>(null);
+  const [settings, setSettings] = React.useState<PlanningSettings | null>(null);
+  const [editingSettings, setEditingSettings] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [reloads, setReloads] = React.useState(0); // bumped to reload after a confirmation
   const [adding, setAdding] = React.useState(false);
@@ -26,8 +28,12 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
 
   React.useEffect(() => {
     let live = true;
-    adapter.load().then(
-      (s) => live && setSchedule(s),
+    Promise.all([adapter.load(), adapter.loadSettings()]).then(
+      ([loaded, loadedSettings]) => {
+        if (!live) return;
+        setSchedule(loaded);
+        setSettings(loadedSettings);
+      },
       (e: unknown) => live && setError(messageOf(e)),
     );
     return () => {
@@ -36,17 +42,31 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
   }, [adapter, reloads]);
 
   if (error) return <div className="ct-message ct-error">Couldn&apos;t load the capacity timeline: {error}</div>;
-  if (!schedule) return <div className="ct-message">Loading the capacity timeline…</div>;
+  if (!schedule || !settings) return <div className="ct-message">Loading the capacity timeline…</div>;
 
-  const propose = (change: Change) => {
+  const propose = (change: Change, using: PlanningSettings = settings) => {
     try {
-      const settings = defaultSettings; // until ticket 07's settings surface
-      setPending({ change, settings, proposal: proposeReflow(schedule, change, settings) });
+      setPending({ change, proposal: proposeReflow(schedule, change, using) });
       setShowCurrent(false);
       setAdding(false);
       setSaveError(null);
     } catch (e) {
       setSaveError(messageOf(e));
+    }
+  };
+  // Saving new settings while a proposal is pending discards it, and the same change is proposed again under them.
+  const saveSettings = async (next: PlanningSettings) => {
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await adapter.saveSettings(next);
+      setSettings(next);
+      setEditingSettings(false);
+      if (pending) propose(pending.change, next);
+    } catch (e) {
+      setSaveError(messageOf(e));
+    } finally {
+      setSaving(false);
     }
   };
   // Cancelling a change that fits drops the proposal: nothing was saved, so the plan is as it was.
@@ -74,10 +94,20 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
   const shown = pending && !showCurrent ? pending.proposal.schedule : schedule;
   return (
     <div className="ct-root">
-      {!pending && !adding && (
+      {!editingSettings && (
         <div className="ct-toolbar">
-          <button type="button" onClick={() => setAdding(true)}>Add urgent Job</button>
+          {!pending && !adding && <button type="button" onClick={() => setAdding(true)}>Add urgent Job</button>}
+          <button type="button" onClick={() => setEditingSettings(true)} disabled={saving}>Planning settings</button>
         </div>
+      )}
+      {editingSettings && (
+        <SettingsForm
+          settings={settings}
+          pending={!!pending}
+          saving={saving}
+          onSave={saveSettings}
+          onCancel={() => setEditingSettings(false)}
+        />
       )}
       {adding && (
         <UrgentJobForm schedule={schedule} division={division} onPropose={propose} onCancel={() => setAdding(false)} />
@@ -190,6 +220,72 @@ function UrgentJobForm({ schedule, division, onPropose, onCancel }: UrgentJobFor
   );
 }
 
+interface SettingsFormProps {
+  settings: PlanningSettings;
+  pending: boolean; // a proposal is waiting, and saving will build it again
+  saving: boolean;
+  onSave: (settings: PlanningSettings) => void;
+  onCancel: () => void;
+}
+
+// The Planning settings for the whole Design Capability. Only a Lead can save them; Dataverse refuses anyone else.
+function SettingsForm({ settings, pending, saving, onSave, onCancel }: SettingsFormProps): React.ReactElement {
+  const [draft, setDraft] = React.useState(settings);
+  const set = (patch: Partial<PlanningSettings>) => setDraft({ ...draft, ...patch });
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    onSave(draft);
+  };
+  return (
+    <form className="ct-panel ct-form" onSubmit={submit}>
+      <h3>Planning settings</h3>
+      <label>
+        Priority order{' '}
+        <select value={draft.priority} onChange={(e) => set({ priority: e.target.value as PlanningSettings['priority'] })}>
+          <option value="deadline">{SETTING_LABELS.priority.deadline}</option>
+          <option value="keep-order">{SETTING_LABELS.priority['keep-order']}</option>
+        </select>
+      </label>
+      <label>
+        <input type="checkbox" checked={draft.preemptInProgress} onChange={(e) => set({ preemptInProgress: e.target.checked })} />
+        {' '}Urgent work may pre-empt a Job in progress
+      </label>
+      <label>
+        Split granularity{' '}
+        <select value={draft.step} onChange={(e) => set({ step: Number(e.target.value) as PlanningSettings['step'] })}>
+          <option value={0.5}>{SETTING_LABELS.step[0.5]}</option>
+          <option value={1}>{SETTING_LABELS.step[1]}</option>
+          <option value={0}>{SETTING_LABELS.step[0]}</option>
+        </select>
+      </label>
+      <label>
+        <input type="checkbox" checked={draft.contiguous} onChange={(e) => set({ contiguous: e.target.checked })} />
+        {' '}A split Job must be contiguous (no skipped days)
+      </label>
+      {pending && <p>Saving discards the pending proposal and builds it again with these settings.</p>}
+      <div className="ct-actions">
+        <button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
+        <button type="button" onClick={onCancel} disabled={saving}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
+const SETTING_LABELS = {
+  priority: { deadline: 'Earliest deadline first', 'keep-order': 'Keep the current order, urgent Jobs to the front' },
+  step: { 0.5: 'Half hours', 1: 'Whole hours', 0: 'Any amount' },
+} as const;
+
+// e.g. "earliest deadline first · no pre-emption · half-hour pieces · may skip days"
+function describeSettings(s: PlanningSettings): string {
+  return [
+    s.priority === 'deadline' ? 'earliest deadline first' : 'current order, urgent Jobs to the front',
+    s.preemptInProgress ? 'urgent work may pre-empt Jobs in progress' : 'no pre-emption',
+    s.step === 0.5 ? 'half-hour pieces' : s.step === 1 ? 'whole-hour pieces' : 'pieces of any size',
+    s.contiguous ? 'split Jobs contiguous' : 'split Jobs may skip days',
+  ].join(' · ');
+}
+
 interface ProposalPanelProps {
   pending: Pending;
   saving: boolean;
@@ -212,6 +308,7 @@ function ProposalPanel(props: ProposalPanelProps): React.ReactElement {
   return (
     <section className={`ct-panel ct-proposal ${fits ? 'ct-proposal-fits' : 'ct-proposal-reflow'}`}>
       <h3>{fits ? 'Fits without moving anything' : 'Reflow proposal'}</h3>
+      <p className="ct-settings-used">Built with: {describeSettings(proposal.settings)}</p>
       <ul className="ct-notes">
         {proposal.notes.map((note) => <li key={note}>{note}</li>)}
       </ul>

@@ -25,6 +25,10 @@ export const PROPOSAL_KIND = { fits: 100000000, reflow: 100000001 } as const;
 
 export const PROPOSAL_DECISION = { approved: 100000000, rejected: 100000001 } as const;
 
+export const PRIORITY = { deadline: 100000000, 'keep-order': 100000001 } as const;
+
+export const SPLIT_STEP = { half: 100000000, whole: 100000001, any: 100000002 } as const;
+
 export interface DesignerRow {
   obt_designerid: string;
   obt_name: string;
@@ -103,6 +107,17 @@ export interface ReflowProposalRow {
   // notification flow; "[]" for a rejection
 }
 
+// The Lead's planning rules: one record for the whole Design Capability. Blank columns mean the default. Only the
+// Lead security role may write to it.
+export interface PlanningSettingsRow {
+  obt_planningsettingsid: string;
+  obt_name: string;
+  obt_priority: number | null; // PRIORITY; blank is earliest deadline first
+  obt_preemptinprogress: boolean | null; // blank is no
+  obt_splitstep: number | null; // SPLIT_STEP; blank is half hours
+  obt_contiguous: boolean | null; // blank is no: split Jobs may skip days
+}
+
 export interface Tables {
   obt_designer: DesignerRow;
   obt_skill: SkillRow;
@@ -112,14 +127,17 @@ export interface Tables {
   obt_leave: LeaveRow;
   obt_publicholiday: PublicHolidayRow;
   obt_interruption: InterruptionRow;
+  obt_planningsettings: PlanningSettingsRow;
 }
 
 export type Table = keyof Tables;
-export const TABLES: Table[] = [
+// The tables a Schedule is loaded from.
+export type ScheduleTable = Exclude<Table, 'obt_planningsettings'>;
+export const TABLES: ScheduleTable[] = [
   'obt_designer', 'obt_skill', 'obt_designer_skill', 'obt_job',
   'obt_plannedallocation', 'obt_leave', 'obt_publicholiday', 'obt_interruption',
 ];
-export type Rows = { [T in Table]: Tables[T][] };
+export type Rows = { [T in ScheduleTable]: Tables[T][] };
 
 // The columns to select from each table: every key of its row type.
 export const COLUMNS: { [T in Table]: (keyof Tables[T])[] } = {
@@ -136,13 +154,18 @@ export const COLUMNS: { [T in Table]: (keyof Tables[T])[] } = {
   obt_leave: ['obt_leaveid', '_obt_designer_value', 'obt_startdate', 'obt_enddate'],
   obt_publicholiday: ['obt_publicholidayid', 'obt_name', 'obt_office', 'obt_date'],
   obt_interruption: ['obt_interruptionid', '_obt_designer_value', 'obt_date', 'obt_hours'],
+  obt_planningsettings: [
+    'obt_planningsettingsid', 'obt_name', 'obt_priority', 'obt_preemptinprogress', 'obt_splitstep', 'obt_contiguous',
+  ],
 };
 
-// The tables the timeline writes to when the Lead approves or rejects a proposal, and the rows it creates in them.
+// The tables the timeline writes to when the Lead approves or rejects a proposal or saves Planning settings, and
+// the rows it creates in them.
 export interface WriteTables {
   obt_job: JobRow;
   obt_plannedallocation: PlannedAllocationRow;
   obt_reflowproposal: ReflowProposalRow;
+  obt_planningsettings: PlanningSettingsRow;
 }
 export type WriteTable = keyof WriteTables;
 export type RowCreate = { [T in WriteTable]: { table: T; row: WriteTables[T] } }[WriteTable];
@@ -151,7 +174,13 @@ export interface RowDelete {
   table: 'obt_plannedallocation';
   id: string;
 }
-export type RowWrite = RowCreate | RowDelete;
+// Saving Planning settings changes the existing record's columns.
+export interface RowUpdate {
+  table: 'obt_planningsettings';
+  id: string;
+  update: Partial<PlanningSettingsRow>;
+}
+export type RowWrite = RowCreate | RowDelete | RowUpdate;
 
 // How each written table's lookups are sent: `_<column>_value` becomes `<navigation property>@odata.bind`
 // pointing at a row in the target table. Navigation properties use the lookup's schema name, assumed here
@@ -168,12 +197,14 @@ export const LOOKUPS: { [T in WriteTable]: Record<string, { navigation: string; 
     _obt_designer_value: { navigation: 'obt_Designer', entitySet: 'obt_designers' },
   },
   obt_reflowproposal: {},
+  obt_planningsettings: {},
 };
 
 export const ENTITY_SETS: { [T in WriteTable]: string } = {
   obt_job: 'obt_jobs',
   obt_plannedallocation: 'obt_plannedallocations',
   obt_reflowproposal: 'obt_reflowproposals',
+  obt_planningsettings: 'obt_planningsettingses',
 };
 
 // Where rows come from: the PCF Web API in the app, an in-memory fake in tests.

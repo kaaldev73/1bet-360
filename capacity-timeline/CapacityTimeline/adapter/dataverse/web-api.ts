@@ -3,7 +3,7 @@
 // Not covered by tests: check it by hand in the dev environment.
 
 import { COLUMNS, ENTITY_SETS, LOOKUPS } from './schema';
-import type { RowCreate, RowStore, RowWrite, Table, Tables } from './schema';
+import type { RowStore, RowWrite, Table, Tables, WriteTable } from './schema';
 
 const PAGE_SIZE = 5000;
 const API = '/api/data/v9.2';
@@ -34,14 +34,7 @@ export function webApiStore(webAPI: ComponentFramework.WebApi): RowStore {
         'Content-Transfer-Encoding: binary',
         `Content-ID: ${i + 1}`,
         '',
-        ...('row' in w
-          ? [
-            `POST ${location.origin}${API}/${ENTITY_SETS[w.table]} HTTP/1.1`,
-            'Content-Type: application/json; type=entry',
-            '',
-            JSON.stringify(writeShape(w)),
-          ]
-          : [`DELETE ${location.origin}${API}/${ENTITY_SETS[w.table]}(${w.id}) HTTP/1.1`, '']),
+        ...request(w),
       ].join('\r\n'));
       const body = [
         `--${batch}`,
@@ -70,8 +63,29 @@ export function webApiStore(webAPI: ComponentFramework.WebApi): RowStore {
   };
 }
 
+function request(w: RowWrite): string[] {
+  if ('row' in w) {
+    return [
+      `POST ${location.origin}${API}/${ENTITY_SETS[w.table]} HTTP/1.1`,
+      'Content-Type: application/json; type=entry',
+      '',
+      JSON.stringify(writeShape(w.table, w.row)),
+    ];
+  }
+  if ('update' in w) {
+    return [
+      `PATCH ${location.origin}${API}/${ENTITY_SETS[w.table]}(${w.id}) HTTP/1.1`,
+      'Content-Type: application/json; type=entry',
+      'If-Match: *', // update only: never create a record by PATCH
+      '',
+      JSON.stringify(writeShape(w.table, w.update)),
+    ];
+  }
+  return [`DELETE ${location.origin}${API}/${ENTITY_SETS[w.table]}(${w.id}) HTTP/1.1`, ''];
+}
+
 // Read-shape lookups (`_obt_designer_value`) become `obt_Designer@odata.bind: "/obt_designers(<id>)"`.
-function writeShape({ table, row }: RowCreate): Record<string, unknown> {
+function writeShape(table: WriteTable, row: object): Record<string, unknown> {
   const lookups = LOOKUPS[table];
   const body: Record<string, unknown> = {};
   for (const [column, value] of Object.entries(row)) {

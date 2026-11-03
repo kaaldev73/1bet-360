@@ -3,10 +3,9 @@
 
 import type { Change, PlanningSettings, Proposal, Schedule } from '../engine';
 
-// A proposal the Lead approved or rejected, with what produced it.
+// A proposal the Lead approved or rejected, with the change that produced it. The proposal records its settings.
 export interface Confirmation {
   change: Change;
-  settings: PlanningSettings;
   proposal: Proposal;
 }
 
@@ -18,6 +17,10 @@ export interface ScheduleAdapter {
   confirm(confirmation: Confirmation): Promise<void>;
   // Records that the Lead rejected a proposal. The plan stays as it is.
   reject(confirmation: Confirmation): Promise<void>;
+  // The Lead's Planning settings, or the defaults until a Lead saves some.
+  loadSettings(): Promise<PlanningSettings>;
+  // Saves the Planning settings for the whole Design Capability. Only a Lead may: the store refuses anyone else.
+  saveSettings(settings: PlanningSettings): Promise<void>;
 }
 
 export { fixtureAdapter } from './fixture';

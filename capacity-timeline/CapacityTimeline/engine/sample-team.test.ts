@@ -66,7 +66,8 @@ const urgentJob = (id: string, title: string, designerId: string, reviewerId: st
   id, title, designerId, reviewerId, skill, estimatedHours: hours, remainingHours: hours, deadline, status: 'accepted',
 });
 
-const addUrgent = (s: Schedule, job: Job): Proposal => proposeReflow(s, { type: 'urgent-job', job }, defaultSettings);
+const addUrgent = (s: Schedule, job: Job, settings: PlanningSettings = defaultSettings): Proposal =>
+  proposeReflow(s, { type: 'urgent-job', job }, settings);
 
 // The prototype's walkthroughs "squeeze" and "urgent", on the team as planned before anything changes.
 describe('an urgent Job on the sample team', () => {
@@ -132,8 +133,14 @@ describe('an urgent Job on the sample team', () => {
     ]);
   });
 
-  it('keeps the existing plan when it fits, and freezes everyone but its Designer when it doesn\'t', () => {
-    const current = replan(sampleTeam()).schedule;
+  const settingsCases: [string, PlanningSettings][] = [
+    ['default settings', defaultSettings],
+    ['keep-order, pre-emption, whole hours, contiguous', { priority: 'keep-order', preemptInProgress: true, step: 1, contiguous: true }],
+    ['deadline, any amount, contiguous', { ...defaultSettings, step: 0, contiguous: true }],
+  ];
+
+  it.each(settingsCases)('keeps the existing plan when it fits, and freezes everyone but its Designer when it doesn\'t (%s)', (_, settings) => {
+    const current = replan(sampleTeam(), settings).schedule;
     const urgents = [
       urgentJob('U1', 'Small fix', 'gopal', 'farah', 'print', 3, 2),
       urgentJob('U2', 'Long deck', 'farah', 'hana', 'presentation', 30, 14),
@@ -144,7 +151,14 @@ describe('an urgent Job on the sample team', () => {
     const designerOf = new Map(current.jobs.map((j) => [j.id, j.designerId]));
 
     for (const u of urgents) {
-      const p = addUrgent(current, u);
+      const p = addUrgent(current, u, settings);
+      expect(p.settings, u.id).toEqual(settings);
+      if (settings.contiguous) expectContiguous(p.schedule, u.id);
+      if (!settings.preemptInProgress) {
+        // Jobs in progress don't move.
+        const inProgress = (s: Schedule) => s.allocations.filter((a) => current.jobs.some((j) => j.id === a.jobId && j.status === 'wip'));
+        expect(inProgress(p.schedule), u.id).toEqual(inProgress(current));
+      }
       if (p.kind === 'fits') {
         expect(p.schedule.allocations.filter((a) => a.jobId !== u.id), u.id).toEqual(current.allocations);
         expect(p.changes.map((c) => c.jobId), u.id).toEqual([u.id]);
@@ -172,11 +186,93 @@ describe('an urgent Job on the sample team', () => {
         expect(hours, `${u.id} ${k}`).toBeLessThanOrEqual((holiday ? 0 : designer.productionCapacity) + 1e-9);
       }
     }
-    expect(urgents.map((u) => addUrgent(current, u).kind)).toEqual(['fits', 'fits', 'reflow', 'reflow', 'reflow']);
+    expect(urgents.map((u) => addUrgent(current, u, settings).kind)).toEqual(['fits', 'fits', 'reflow', 'reflow', 'reflow']);
   });
 });
 
-// Each variant of the team, under each split granularity, must keep the planning rules.
+// The prototype's walkthroughs Q1 to Q3: each planning setting gives a different proposal on the same input.
+describe('planning settings on the sample team', () => {
+  const current = () => replan(sampleTeam()).schedule;
+  const keynote = urgentJob('U1', 'CEO keynote deck', 'asha', 'chitra', 'presentation', 8, 5);
+  const atRisk = (p: Proposal) => p.outcomes.filter((o) => o.atRisk).map((o) => [o.jobId, o.reasons.map((r) => r.kind)]);
+
+  it('Q1: earliest deadline first puts the keynote deck behind Asha\'s nearer deadlines; keeping the order puts it at the front', () => {
+    const byDeadline = addUrgent(current(), keynote);
+    const keepOrder = addUrgent(current(), keynote, { ...defaultSettings, priority: 'keep-order' });
+
+    expect(planOf(byDeadline, 'asha').slice(0, 7)).toEqual([
+      'd0 J1 6h', 'd0 J2 1h', 'd1 J7 QC 1.5h', 'd1 J2 5.5h', 'd2 J5 QC 1h', 'd2 J2 5.5h', 'd2 U1 0.5h',
+    ]);
+    expect(atRisk(byDeadline)).toEqual([]);
+    // The deck goes in straight after the work Asha has in progress: her investor deck and her review of the Town
+    // hall deck. The Brand refresh brochure waits, and so does her review of Ben's social posts, which turns them late.
+    expect(planOf(keepOrder, 'asha').slice(0, 9)).toEqual([
+      'd0 J1 6h', 'd0 U1 1h', 'd1 J7 QC 1.5h', 'd1 U1 5.5h', 'd2 U1 1.5h', 'd2 J2 5.5h',
+      'd3 J2 6.5h', 'd3 J5 QC 0.5h', 'd4 J5 QC 0.5h',
+    ]);
+    expect(atRisk(keepOrder)).toEqual([['J2', ['qc-late']], ['J5', ['qc-late']]]);
+    expect(keepOrder.notes).toContain('"Brand refresh brochure" was on time, and is At-risk after the reflow.');
+  });
+
+  it('Q1: with pre-emption, the investor deck in progress slips, and Asha\'s late review makes Chitra\'s Town hall deck At-risk', () => {
+    const kept = addUrgent(current(), keynote, { ...defaultSettings, priority: 'keep-order' });
+    const preempted = addUrgent(current(), keynote, { ...defaultSettings, priority: 'keep-order', preemptInProgress: true });
+
+    for (const jobId of ['J1', 'J7']) {
+      expect(kept.changes.map((c) => c.jobId), jobId).not.toContain(jobId);
+      expect(preempted.changes.map((c) => c.jobId), jobId).toContain(jobId);
+    }
+    expect(planOf(preempted, 'asha').slice(0, 4)).toEqual(['d0 U1 7h', 'd1 U1 1h', 'd1 J1 6h', 'd2 J7 QC 1.5h']);
+    expect(atRisk(preempted)).toEqual([
+      ['J1', ['qc-late']], ['J2', ['qc-late']], ['J5', ['qc-late']], ['J7', ['qc-late']],
+    ]);
+    // Chitra's own work still doesn't move: it's her Town hall deck's review, on Asha, that is late.
+    const own = (p: Proposal) => planOf(p, 'chitra').filter((line) => !line.includes('QC'));
+    expect(own(preempted)).toEqual(own(kept));
+  });
+
+  it('Q1: pre-emption changes nothing when, earliest deadline first, the urgent Job waits anyway', () => {
+    const p = addUrgent(current(), keynote, { ...defaultSettings, preemptInProgress: true });
+
+    expect(planOf(p, 'asha')).toEqual(planOf(addUrgent(current(), keynote), 'asha'));
+    expect(p.settings.preemptInProgress).toBe(true);
+  });
+
+  it('Q2: after Ben\'s 1.5h Interruption, whole-hour splits leave half an hour of his day unused', () => {
+    // Ticket 08 makes the Interruption a change of its own. Here the team is planned with it already logged.
+    const team = { ...sampleTeam(), interruptions: { ben: { 0: 1.5 } } };
+    const ben = (step: PlanningSettings['step']) => planOf(replan(team, { ...defaultSettings, step }), 'ben');
+
+    expect(ben(0.5).slice(0, 3)).toEqual(['d0 J4 5.5h', 'd1 J4 3.5h', 'd1 J5 3.5h']);
+    expect(ben(1).slice(0, 3)).toEqual(['d0 J4 5h', 'd1 J4 4h', 'd1 J5 3h']);
+    // A 1.5h Interruption leaves a half-hour-shaped day, so "any amount" plans it as half hours do. A 1.25h one doesn't.
+    expect(ben(0)).toEqual(ben(0.5));
+    const quarter = { ...sampleTeam(), interruptions: { ben: { 0: 1.25 } } };
+    expect(planOf(replan(quarter, { ...defaultSettings, step: 0 }), 'ben').slice(0, 2)).toEqual(['d0 J4 5.75h', 'd1 J4 3.25h']);
+  });
+
+  it('Q3: the award entry fits into Ben\'s holes across the week, or, contiguous, as 6h and 1h on consecutive days', () => {
+    // As in walkthrough "squeeze": Ben's "Social post set" has already reached peer review QC.
+    const planned = current();
+    const squeezed: Schedule = {
+      ...planned,
+      jobs: planned.jobs.map((j) => (j.id === 'J5' ? { ...j, remainingHours: 0 } : j)),
+      allocations: planned.allocations.filter((a) => !(a.jobId === 'J5' && a.kind === 'production')),
+    };
+    const award = urgentJob('U2', 'Award entry graphics', 'ben', 'asha', 'illustration', 7, 8);
+    const pieces = (p: Proposal) => planOf(p, 'ben').filter((line) => line.includes('U2'));
+
+    const loose = addUrgent(squeezed, award);
+    const together = addUrgent(squeezed, award, { ...defaultSettings, contiguous: true });
+
+    expect([loose.kind, together.kind]).toEqual(['fits', 'fits']);
+    expect(pieces(loose)).toEqual(['d1 U2 5h', 'd2 U2 1h', 'd6 U2 1h']);
+    expect(pieces(together)).toEqual(['d6 U2 6h', 'd7 U2 1h']);
+    expect(together.settings.contiguous).toBe(true);
+  });
+});
+
+// Each variant of the team, under each split granularity and contiguity, must keep the planning rules.
 const variants: [string, () => Schedule][] = [
   ['as given', sampleTeam],
   ['with leave and Interruptions', () => ({
@@ -190,12 +286,35 @@ const variants: [string, () => Schedule][] = [
   }],
 ];
 
-const granularities: PlanningSettings['step'][] = [0.5, 1];
+const splits: [string, PlanningSettings][] = ([0.5, 1, 0] as const).flatMap((step) => [false, true].map((contiguous) =>
+  [`in ${step || 'any'}${step ? 'h' : ''} pieces${contiguous ? ', contiguous' : ''}`, { ...defaultSettings, step, contiguous }] as [string, PlanningSettings]));
+
+// The capacity of a Designer-day, stated from the spec's rule against the raw team data, not taken from the engine.
+const rawCapacity = (s: Schedule, designerId: string, day: number): number => {
+  const designer = s.designers.find((x) => x.id === designerId)!;
+  const closed = (s.leave[designerId] ?? []).includes(day) || (s.calendar.holidays[designer.office] ?? []).includes(day);
+  return closed ? 0 : designer.productionCapacity - (s.interruptions[designerId]?.[day] ?? 0);
+};
+
+// Under "must be contiguous", a Job's production, and its QC block, has a piece on every day from its first to its
+// last on which the Designer has capacity at all.
+const expectContiguous = (s: Schedule, label: string) => {
+  for (const job of s.jobs) {
+    for (const kind of ['production', 'qc'] as const) {
+      const mine = s.allocations.filter((a) => a.jobId === job.id && a.kind === kind);
+      const days = new Set(mine.map((a) => a.day));
+      for (let day = Math.min(...days) + 1; day < Math.max(...days); day++) {
+        if (!days.has(day)) expect(rawCapacity(s, mine[0].designerId, day), `${label} ${job.id} ${kind} skips d${day}`).toBe(0);
+      }
+    }
+  }
+};
 
 describe.each(variants)('planning invariants: sample team %s', (_, team) => {
-  describe.each(granularities)('in %sh pieces', (step) => {
+  describe.each(splits)('%s', (_label, settings) => {
+    const { step } = settings;
     const before = team();
-    const p = replan(team(), { ...defaultSettings, step });
+    const p = replan(team(), settings);
     const used = new Map<string, number>();
     for (const a of p.schedule.allocations) {
       used.set(a.designerId + '|' + a.day, (used.get(a.designerId + '|' + a.day) ?? 0) + a.hours);
@@ -206,14 +325,9 @@ describe.each(variants)('planning invariants: sample team %s', (_, team) => {
     });
 
     it('never plans a Designer-day beyond its capacity', () => {
-      // The bound is stated from the spec's rule against the raw team data, not taken from the engine.
       for (const [k, hours] of used) {
-        const [designerId, d] = k.split('|');
-        const day = Number(d);
-        const designer = before.designers.find((x) => x.id === designerId)!;
-        const closed = (before.leave[designerId] ?? []).includes(day) || (before.calendar.holidays[designer.office] ?? []).includes(day);
-        const capacity = closed ? 0 : designer.productionCapacity - (before.interruptions[designerId]?.[day] ?? 0);
-        expect(hours, k).toBeLessThanOrEqual(capacity + 1e-9);
+        const [designerId, day] = k.split('|');
+        expect(hours, k).toBeLessThanOrEqual(rawCapacity(before, designerId, Number(day)) + 1e-9);
       }
     });
 
@@ -225,12 +339,16 @@ describe.each(variants)('planning invariants: sample team %s', (_, team) => {
       }
     });
 
-    it(`cuts split production pieces into whole multiples of ${step}h, and QC pieces into half hours`, () => {
+    it.skipIf(step === 0)(`cuts split production pieces into whole multiples of ${step}h, and QC pieces into half hours`, () => {
       // Every Job in the team has whole remaining hours, so every piece, including the last, must be whole steps.
       for (const a of p.schedule.allocations) {
         const size = a.kind === 'qc' ? 0.5 : step;
         expect((a.hours / size) % 1, `${a.jobId} ${a.kind} d${a.day} ${a.hours}h`).toBeCloseTo(0);
       }
+    });
+
+    it.runIf(settings.contiguous)('keeps every split Job on consecutive working days that have capacity', () => {
+      expectContiguous(p.schedule, 'replan');
     });
 
     it('plans every Job\'s production on its own Designer, no more than its remaining hours', () => {

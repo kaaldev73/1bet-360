@@ -48,11 +48,15 @@ export interface Schedule {
   allocations: Allocation[];
 }
 
+// The Lead's planning rules. Every proposal is built with one set, and records it.
 export interface PlanningSettings {
+  priority: 'deadline' | 'keep-order'; // earliest deadline first, or keep the current order with urgent Jobs at the front
+  preemptInProgress: boolean; // whether a reflow may move a Job that is in progress
   step: 0.5 | 1 | 0; // split granularity: half hours, whole hours, or any amount
+  contiguous: boolean; // a split Job must be worked on every working day from start to finish, or may skip days
 }
 
-export const defaultSettings: PlanningSettings = { step: 0.5 };
+export const defaultSettings: PlanningSettings = { priority: 'deadline', preemptInProgress: false, step: 0.5, contiguous: false };
 
 export type Change =
   | { type: 'replan' } // plan every active Job from scratch
@@ -83,6 +87,7 @@ export interface JobChange {
 
 export interface Proposal {
   kind: 'fits' | 'reflow'; // fits: nothing already planned moves, so the Lead just confirms it
+  settings: PlanningSettings; // the settings it was built with
   schedule: Schedule; // becomes the current schedule when the Lead approves
   outcomes: JobOutcome[];
   changes: JobChange[];

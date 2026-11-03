@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { capacityOf, defaultSettings, outcomesOf, proposeReflow, qcBlockHours, utilization } from './index';
-import type { Designer, Job, Proposal, Schedule } from './index';
+import type { Designer, Job, PlanningSettings, Proposal, Schedule } from './index';
 
 const designer = (id: string, more: Partial<Designer> = {}): Designer => ({
   id, name: id, division: 'Global', office: 'North', productionCapacity: 7, skills: ['print'], ...more,
@@ -215,6 +215,128 @@ describe('an urgent Job', () => {
     expect(() => urgent(current(), job('U1', 'asha', 2, 4, { reviewerId: 'asha' }))).toThrow(
       'A Job\'s Reviewer can\'t be its own Designer',
     );
+  });
+});
+
+describe('planning settings', () => {
+  const urgent = (s: Schedule, u: Job, settings: PlanningSettings): Proposal =>
+    proposeReflow(s, { type: 'urgent-job', job: u }, settings);
+  const piece = (jobId: string, designerId: string, day: number, hours: number, kind: 'production' | 'qc' = 'production') =>
+    ({ jobId, designerId, day, hours, kind });
+
+  it('are recorded on every proposal', () => {
+    const settings: PlanningSettings = { priority: 'keep-order', preemptInProgress: true, step: 1, contiguous: true };
+    const s = schedule([designer('asha')], [job('J1', 'asha', 4, 4)]);
+
+    expect(proposeReflow(s, { type: 'replan' }, settings).settings).toEqual(settings);
+    expect(urgent(s, job('U1', 'asha', 2, 4), settings).settings).toEqual(settings);
+    expect(defaultSettings).toEqual({ priority: 'deadline', preemptInProgress: false, step: 0.5, contiguous: false });
+  });
+
+  describe('contiguity', () => {
+    // Asha has 3h free on Monday, none on Tuesday, and the rest of the week free.
+    const busy = () => schedule([designer('asha')], [job('X', 'asha', 4, 4), job('Y', 'asha', 7, 4)], {
+      allocations: [
+        piece('X', 'asha', 0, 4), piece('X', 'reviewer', 0, 1, 'qc'),
+        piece('Y', 'asha', 1, 7), piece('Y', 'reviewer', 1, 1.5, 'qc'),
+      ],
+    });
+
+    it('lets a split Job skip a full day, or keeps it to consecutive working days', () => {
+      const loose = urgent(busy(), job('U1', 'asha', 6, 4), defaultSettings);
+      const together = urgent(busy(), job('U1', 'asha', 6, 4), { ...defaultSettings, contiguous: true });
+
+      expect([loose.kind, together.kind]).toEqual(['fits', 'fits']);
+      expect(plan(loose).filter((line) => line.includes('U1'))).toEqual(['asha d0 U1 3h', 'asha d2 U1 3h', 'reviewer d2 U1 QC 1h']);
+      expect(plan(together).filter((line) => line.includes('U1'))).toEqual(['asha d2 U1 6h', 'reviewer d2 U1 QC 1h']);
+    });
+
+    it('doesn\'t count a day with no capacity, such as leave, as a skip', () => {
+      const s = schedule([designer('asha')], [job('X', 'asha', 4, 4)], {
+        leave: { asha: [1] },
+        allocations: [piece('X', 'asha', 0, 4), piece('X', 'reviewer', 0, 1, 'qc')],
+      });
+
+      const p = urgent(s, job('U1', 'asha', 6, 4), { ...defaultSettings, contiguous: true });
+
+      expect(plan(p).filter((line) => line.includes('U1'))).toEqual(['asha d0 U1 3h', 'asha d2 U1 3h', 'reviewer d2 U1 QC 1h']);
+    });
+
+    it('leaves the rest of a Job unplanned, and At-risk, rather than skip a day', () => {
+      // Asha is part-way through X, which leaves her 4h free on Monday, none on Tuesday, then an hour a day.
+      // No run of days takes 6h, and X can't move.
+      const s = schedule([designer('asha')], [job('X', 'asha', 30, 4, { remainingHours: 28, status: 'wip' })], {
+        allocations: [piece('X', 'asha', 0, 3), piece('X', 'asha', 1, 7), ...[2, 3, 4].map((day) => piece('X', 'asha', day, 6))],
+      });
+      const u1 = job('U1', 'asha', 6, 4);
+
+      const loose = urgent(s, u1, defaultSettings);
+      const together = urgent(s, u1, { ...defaultSettings, contiguous: true });
+
+      expect(plan(loose).filter((line) => line.startsWith('asha') && line.includes('U1'))).toEqual([
+        'asha d0 U1 4h', 'asha d2 U1 1h', 'asha d3 U1 1h',
+      ]);
+      expect(plan(together).filter((line) => line.includes('U1'))).toEqual(['asha d0 U1 4h']);
+      expect(together.outcomes.find((o) => o.jobId === 'U1')!.reasons).toEqual([{ kind: 'production-unplanned', hours: 2 }]);
+    });
+  });
+
+  it('plans earliest deadline first, or keeps the current order with the urgent Job at the front', () => {
+    // Asha's plan runs J1 (due Friday) before J2 (due Tuesday). A 5h urgent Job is due Monday.
+    const s = schedule([designer('asha')], [job('J1', 'asha', 4, 4), job('J2', 'asha', 4, 1)], {
+      allocations: [
+        piece('J1', 'asha', 0, 4), piece('J1', 'reviewer', 0, 1, 'qc'),
+        piece('J2', 'asha', 1, 4), piece('J2', 'reviewer', 1, 1, 'qc'),
+      ],
+    });
+    const u1 = job('U1', 'asha', 5, 0);
+    const ashaOnly = (p: Proposal) => plan(p).filter((line) => line.startsWith('asha'));
+
+    expect(ashaOnly(urgent(s, u1, defaultSettings))).toEqual([
+      'asha d0 U1 5h', 'asha d0 J2 2h', 'asha d1 J2 2h', 'asha d1 J1 4h',
+    ]);
+    expect(ashaOnly(urgent(s, u1, { ...defaultSettings, priority: 'keep-order' }))).toEqual([
+      'asha d0 U1 5h', 'asha d0 J1 2h', 'asha d1 J1 2h', 'asha d1 J2 4h',
+    ]);
+  });
+
+  it('moves a Job in progress only when urgent work may pre-empt it', () => {
+    // W1 is in progress, planned for Monday. A 6h urgent Job is due Monday too.
+    const s = schedule([designer('asha')], [job('W1', 'asha', 8, 4, { remainingHours: 4, status: 'wip' })], {
+      allocations: [piece('W1', 'asha', 0, 4), piece('W1', 'reviewer', 0, 1.5, 'qc')],
+    });
+    const u1 = job('U1', 'asha', 6, 0, { title: 'Rush' });
+
+    const kept = urgent(s, u1, defaultSettings);
+    const preempted = urgent(s, u1, { ...defaultSettings, preemptInProgress: true });
+
+    expect(plan(kept).filter((line) => line.includes('W1'))).toEqual(['asha d0 W1 4h', 'reviewer d0 W1 QC 1.5h']);
+    expect(kept.outcomes.filter((o) => o.atRisk).map((o) => o.jobId)).toEqual(['U1']);
+    expect(plan(preempted).filter((line) => line.startsWith('asha'))).toEqual(['asha d0 U1 6h', 'asha d0 W1 1h', 'asha d1 W1 3h']);
+    expect(preempted.outcomes.filter((o) => o.atRisk)).toEqual([]);
+  });
+
+  it('plans the rest of a Job in progress that is only partly planned, even without pre-emption', () => {
+    // W1 has 6h left but only 2h planned, on Monday.
+    const s = schedule([designer('asha')], [job('W1', 'asha', 8, 4, { remainingHours: 6, status: 'wip' })], {
+      allocations: [piece('W1', 'asha', 0, 2)],
+    });
+
+    const p = proposeReflow(s, { type: 'replan' }, defaultSettings);
+
+    expect(plan(p).filter((line) => line.startsWith('asha'))).toEqual(['asha d0 W1 6h']);
+    expect(p.outcomes[0].atRisk).toBe(false);
+  });
+
+  it('splits in half hours, whole hours, or any amount', () => {
+    // An Interruption leaves Asha 5.75h on Monday.
+    const s = schedule([designer('asha')], [job('J1', 'asha', 8, 4)], { interruptions: { asha: { 0: 1.25 } } });
+    const split = (step: PlanningSettings['step']) =>
+      plan(proposeReflow(s, { type: 'replan' }, { ...defaultSettings, step })).filter((line) => line.startsWith('asha'));
+
+    expect(split(0.5)).toEqual(['asha d0 J1 5.5h', 'asha d1 J1 2.5h']);
+    expect(split(1)).toEqual(['asha d0 J1 5h', 'asha d1 J1 3h']);
+    expect(split(0)).toEqual(['asha d0 J1 5.75h', 'asha d1 J1 2.25h']);
   });
 });
 

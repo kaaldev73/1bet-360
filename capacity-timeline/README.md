@@ -5,8 +5,8 @@ The ONEBET 360 capacity timeline, per ADR 0001 and `.scratch/capacity-timeline/s
 | Module | What it is |
 | --- | --- |
 | `engine/` | The planning engine. Pure: no Dataverse, React, clock or I/O. `index.ts` is its whole public interface; tests live at that seam only. |
-| `adapter/` | Where the `Schedule` comes from, and where approved proposals go. `fixtureAdapter()` serves the sample team and keeps confirmations in memory; `adapter/dataverse/` reads and writes the ONEBET 360 tables. No planning logic. |
-| `ui/` | The React timeline. Renders what the engine returns, and collects changes (so far, an urgent Job). The Lead confirms or cancels a change that fits, and approves or rejects a reflow. No planning logic. |
+| `adapter/` | Where the `Schedule` and the Planning settings come from, and where approved proposals and saved settings go. `fixtureAdapter()` serves the sample team and keeps confirmations and settings in memory; `adapter/dataverse/` reads and writes the ONEBET 360 tables. No planning logic. |
+| `ui/` | The React timeline. Renders what the engine returns, and collects changes (so far, an urgent Job) and Planning settings. The Lead confirms or cancels a change that fits, and approves or rejects a reflow. Each proposal shows the settings it was built with, and saving settings while a proposal is pending builds it again. No planning logic. |
 
 `fixtures/sample-team.ts` is the prototype's invented team (8 Designers, 4 Divisions, 23 Jobs, 15 working days from Mon 2 Nov 2026), shared by the engine tests and the fixture adapter.
 
@@ -26,8 +26,10 @@ The harness fills the `division` input with a placeholder; clear it, or type a D
 
 ## Dataverse adapter
 
-`adapter/dataverse/schema.ts` is the reference for the tables the timeline reads (publisher prefix `obt_`): Designer, Skill, the Designer–Skill intersect, Job, Planned allocation, Leave, Regional public holiday and Interruption, with their columns and choice values. The adapter loads only Jobs that are accepted or in work in progress, along with their production and QC block allocations, and trims leave, holidays, Interruptions and allocations to the window. Deadlines keep their real working-day position, even outside the window.
+`adapter/dataverse/schema.ts` is the reference for the tables the timeline reads (publisher prefix `obt_`): Designer, Skill, the Designer–Skill intersect, Job, Planned allocation, Leave, Regional public holiday, Interruption and Planning settings, with their columns and choice values. The adapter loads only Jobs that are accepted or in work in progress, along with their production and QC block allocations, and trims leave, holidays, Interruptions and allocations to the window. Deadlines keep their real working-day position, even outside the window.
 
 `scheduleToRows` is the inverse mapping, and `seed.ts` uses it to build the sample team as rows. The round-trip tests in `dataverse.test.ts` load those rows through an in-memory fake and get back the same Schedule that the fixture adapter serves.
 
-When the Lead approves a proposal, `confirm` writes it in one commit: its new Jobs, the planned allocations that moved, and an `obt_reflowproposal` audit record. For each changed Job, only the stored pieces that differ from the proposal are deleted, and only the new pieces are created. If those stored pieces no longer match what the proposal started from, `confirm` refuses and writes nothing. `reject` writes only the audit record. Through the Web API, a commit is a single `$batch` changeset, so Dataverse saves all of it or none of it. The audit record's `obt_changeddesigners` lists the Designers whose plans an approval changed, for the notification flow.
+When the Lead approves a proposal, `confirm` writes it in one commit: its new Jobs, the planned allocations that moved, and an `obt_reflowproposal` audit record. For each changed Job, only the stored pieces that differ from the proposal are deleted, and only the new pieces are created. If those stored pieces no longer match what the proposal started from, `confirm` refuses and writes nothing. `reject` writes only the audit record. Through the Web API, a commit is a single `$batch` changeset, so Dataverse saves all of it or none of it. The audit record's `obt_changeddesigners` lists the Designers whose plans an approval changed, for the notification flow, and `obt_settings` holds the settings the proposal was built with.
+
+Planning settings are one `obt_planningsettings` record for the whole Design Capability. With no record, or a blank column, the defaults apply (earliest deadline first, no pre-emption, half-hour pieces, may skip days). `saveSettings` updates the record, or creates it the first time. More than one record stops loading.

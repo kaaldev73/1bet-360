@@ -12,7 +12,7 @@ const QC_STEP = 0.5; // QC blocks are sized and split in half hours, whatever th
 export function proposeReflow(current: Schedule, change: Change, settings: PlanningSettings): Proposal {
   switch (change.type) {
     case 'replan':
-      return proposal('reflow', current, { ...current, allocations: planAll(current, settings) }, []);
+      return proposal('reflow', current, { ...current, allocations: planAll(current, settings) }, [], settings);
     case 'urgent-job':
       return proposeUrgentJob(current, change.job, settings);
   }
@@ -31,30 +31,42 @@ function proposeUrgentJob(current: Schedule, job: Job, settings: PlanningSetting
     allocations: [...current.allocations, ...place(withJob, ledgerOf(current.allocations), added, settings)],
   };
   if (!outcomeOf(fitted, added).atRisk) {
-    return proposal('fits', current, fitted, [`"${job.title}" fits into free time without moving anything already planned.`]);
+    const note = `"${job.title}" fits into free time without moving anything already planned.`;
+    return proposal('fits', current, fitted, [note], settings);
   }
   const touched = new Set([job.designerId]);
   const next: Schedule = { ...withJob, allocations: planTouched(withJob, touched, settings) };
   const opening = `"${job.title}" doesn't fit into free time before its deadline, so this reflow re-plans `
     + `${namesOf(current, touched)}'s days. Everyone else's own work stays where it is.`;
-  return proposal('reflow', current, next, [opening, ...rippleNotes(current, next, touched)]);
+  return proposal('reflow', current, next, [opening, ...rippleNotes(current, next, touched)], settings);
 }
 
 // Touched-only ripple: only the touched Designers' days are re-planned, and everyone else's allocations stay
 // where they are. A touched Designer's Jobs are planned again in full, with their QC blocks going into their
 // Reviewers' free time. The QC blocks a touched Designer does for other Jobs are placed again, after those Jobs'
-// production, which stays put. Everything goes in earliest deadline first.
+// production, which stays put. Everything is placed in priority order. Jobs in progress stay put too, unless urgent
+// work may pre-empt them.
 function planTouched(s: Schedule, touched: Set<string>, settings: PlanningSettings): Allocation[] {
-  const active = activeJobs(s);
+  const fixed = pinned(s, settings);
+  const active = activeJobs(s).filter((j) => !fixed.has(j.id));
   const replanned = new Set(active.filter((j) => touched.has(j.designerId)).map((j) => j.id));
   const qcMoved = new Set(active.filter((j) => !replanned.has(j.id) && touched.has(j.reviewerId)).map((j) => j.id));
   const kept = s.allocations.filter((a) => !replanned.has(a.jobId) && !(qcMoved.has(a.jobId) && a.kind === 'qc'));
   const used = ledgerOf(kept);
-  const placed = byDeadline(active.filter((j) => replanned.has(j.id) || qcMoved.has(j.id))).flatMap((job) =>
+  const moving = active.filter((j) => replanned.has(j.id) || qcMoved.has(j.id));
+  const placed = inPriorityOrder(s, moving, settings).flatMap((job) =>
     replanned.has(job.id)
       ? place(s, used, job, settings)
-      : placeQc(s, used, job, kept.filter((a) => a.jobId === job.id && a.kind === 'production')));
+      : placeQc(s, used, job, kept.filter((a) => a.jobId === job.id && a.kind === 'production'), settings));
   return [...kept, ...placed];
+}
+
+// Jobs in progress whose production is all planned keep their pieces, unless urgent work may pre-empt them.
+// One only partly planned is planned again, so the rest of it finds a place.
+function pinned(s: Schedule, settings: PlanningSettings): Set<string> {
+  if (settings.preemptInProgress) return new Set();
+  const planned = (job: Job) => total(s.allocations.filter((a) => a.jobId === job.id && a.kind === 'production'));
+  return new Set(activeJobs(s).filter((j) => j.status === 'wip' && planned(j) >= j.remainingHours - EPS).map((j) => j.id));
 }
 
 // Plain-English notes on a reflow's side effects: QC blocks landing in a frozen Reviewer's free time, and Jobs
@@ -93,8 +105,8 @@ function listOf(items: string[]): string {
   return items.length <= 1 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
 }
 
-function proposal(kind: Proposal['kind'], current: Schedule, next: Schedule, notes: string[]): Proposal {
-  return { kind, schedule: next, outcomes: outcomesOf(next), changes: changesBetween(current, next), notes };
+function proposal(kind: Proposal['kind'], current: Schedule, next: Schedule, notes: string[], settings: PlanningSettings): Proposal {
+  return { kind, settings, schedule: next, outcomes: outcomesOf(next), changes: changesBetween(current, next), notes };
 }
 
 // Every active Job whose pieces differ between the two plans, in the order the next schedule lists them.
@@ -134,31 +146,42 @@ function activeJobs(s: Schedule): Job[] {
   return s.jobs.filter((j) => j.remainingHours > EPS);
 }
 
-// Earliest deadline first; ties by Job id so the plan is stable.
-function byDeadline(jobs: Job[]): Job[] {
-  return [...jobs].sort((a, b) => a.deadline - b.deadline || a.id.localeCompare(b.id));
+// Earliest deadline first, or the current plan's order (by the day each Job starts) with urgent Jobs not yet
+// planned, such as a new one, at the front, and other Jobs not yet planned at the back. Ties by deadline, then Job id, so the plan is stable.
+function inPriorityOrder(s: Schedule, jobs: Job[], settings: PlanningSettings): Job[] {
+  if (settings.priority === 'deadline') {
+    return [...jobs].sort((a, b) => a.deadline - b.deadline || a.id.localeCompare(b.id));
+  }
+  const start = new Map<string, Day>();
+  for (const a of s.allocations) start.set(a.jobId, Math.min(start.get(a.jobId) ?? Infinity, a.day));
+  const rank = (j: Job) => start.get(j.id) ?? (j.urgent ? -1 : Infinity);
+  return [...jobs].sort((a, b) => rank(a) - rank(b) || a.deadline - b.deadline || a.id.localeCompare(b.id));
 }
 
 type Used = Map<string, number>; // "designer|day" -> hours planned
 const key = (designerId: string, day: Day) => designerId + '|' + day;
 
-// Each Job in turn, earliest deadline first. A QC block takes its Job's priority.
+// Each Job in turn, in priority order. A QC block takes its Job's priority. Jobs in progress keep any pieces
+// already planned, unless urgent work may pre-empt them.
 function planAll(s: Schedule, settings: PlanningSettings): Allocation[] {
-  const used: Used = new Map();
-  return byDeadline(activeJobs(s)).flatMap((job) => place(s, used, job, settings));
+  const fixed = pinned(s, settings);
+  const kept = s.allocations.filter((a) => fixed.has(a.jobId));
+  const used = ledgerOf(kept);
+  const jobs = inPriorityOrder(s, activeJobs(s).filter((j) => !fixed.has(j.id)), settings);
+  return [...kept, ...jobs.flatMap((job) => place(s, used, job, settings))];
 }
 
 // One Job: production on its Designer as soon as possible, split across days where needed, then its QC block
 // on its Reviewer from the day production finishes. There is no QC block until all of the production fits.
 function place(s: Schedule, used: Used, job: Job, settings: PlanningSettings): Allocation[] {
-  const production = fill(s, used, job, 'production', 0, settings.step);
-  return [...production, ...placeQc(s, used, job, production)];
+  const production = fill(s, used, job, 'production', 0, settings.step, settings.contiguous);
+  return [...production, ...placeQc(s, used, job, production, settings)];
 }
 
 // A Job's QC block on its Reviewer, from the day its production finishes. Nothing until all of the production fits.
-function placeQc(s: Schedule, used: Used, job: Job, production: Allocation[]): Allocation[] {
+function placeQc(s: Schedule, used: Used, job: Job, production: Allocation[], settings: PlanningSettings): Allocation[] {
   if (total(production) < job.remainingHours - EPS) return [];
-  return fill(s, used, job, 'qc', lastDay(production)!, QC_STEP);
+  return fill(s, used, job, 'qc', lastDay(production)!, QC_STEP, settings.contiguous);
 }
 
 function ledgerOf(allocations: Allocation[]): Used {
@@ -168,19 +191,36 @@ function ledgerOf(allocations: Allocation[]): Used {
 }
 
 // A Job's production on its Designer, or its QC block on its Reviewer, into their free time from a given day on,
-// as soon as possible.
-function fill(s: Schedule, used: Used, job: Job, kind: Allocation['kind'], from: Day, step: number): Allocation[] {
+// as soon as possible. A contiguous Job, once started, takes time on every working day that has capacity until
+// it's done: it starts on the first day from which that works. If no day does, it takes the longest such run and
+// the rest stays unplanned, rather than skip a day.
+function fill(
+  s: Schedule, used: Used, job: Job, kind: Allocation['kind'], from: Day, step: number, contiguous: boolean,
+): Allocation[] {
   const designerId = kind === 'qc' ? job.reviewerId : job.designerId;
-  const pieces: Allocation[] = [];
-  let left = kind === 'qc' ? qcBlockHours(job) : job.remainingHours;
-  for (let day = from; day < s.calendar.days.length && left > EPS; day++) {
-    const free = capacityOf(s, designerId, day) - (used.get(key(designerId, day)) ?? 0);
-    const take = left <= free + EPS ? left : roundDown(free, step);
-    if (take <= EPS) continue;
-    pieces.push({ jobId: job.id, designerId, day, hours: take, kind });
-    used.set(key(designerId, day), (used.get(key(designerId, day)) ?? 0) + take);
-    left -= take;
+  const hours = kind === 'qc' ? qcBlockHours(job) : job.remainingHours;
+  const run = (start: Day): Allocation[] => {
+    const pieces: Allocation[] = [];
+    let left = hours;
+    for (let day = start; day < s.calendar.days.length && left > EPS; day++) {
+      const capacity = capacityOf(s, designerId, day);
+      const free = capacity - (used.get(key(designerId, day)) ?? 0);
+      const take = left <= free + EPS ? left : roundDown(free, step);
+      if (take <= EPS) {
+        if (contiguous && pieces.length && capacity > EPS) break;
+        continue;
+      }
+      pieces.push({ jobId: job.id, designerId, day, hours: take, kind });
+      left -= take;
+    }
+    return pieces;
+  };
+  let pieces = run(from);
+  for (let start = from + 1; contiguous && total(pieces) < hours - EPS && start < s.calendar.days.length; start++) {
+    const later = run(start);
+    if (total(later) > total(pieces) + EPS) pieces = later;
   }
+  for (const a of pieces) used.set(key(designerId, a.day), (used.get(key(designerId, a.day)) ?? 0) + a.hours);
   return pieces;
 }
 

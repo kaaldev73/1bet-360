@@ -30,6 +30,8 @@
 .ct-proposal-fits { border-left: 4px solid #107c10; }
 .ct-proposal-reflow { border-left: 4px solid #c50f1f; }
 .ct-notes { margin: 0 0 6px; padding-left: 18px; }
+.ct-settings-used { margin: 0 0 6px; color: #605e5c; }
+.ct-toolbar button { margin-right: 6px; }
 .ct-change { margin-bottom: 6px; }
 .ct-piece-proposed { outline: 2px solid #107c10; outline-offset: -1px; }
 .ct-compare { margin-left: 12px; }
