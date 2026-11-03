@@ -1,30 +1,43 @@
 import { describe, expect, it } from 'vitest';
 import { defaultSettings, proposeReflow } from '../../engine';
-import type { Change, Job } from '../../engine';
+import type { Change, Job, Schedule } from '../../engine';
 import { fixtureAdapter } from '../fixture';
 import { dataverseAdapter, scheduleToRows } from './index';
 import type { PlanningWindow } from './index';
 import { sampleTeamSeed, SAMPLE_WINDOW } from './seed';
-import { ALLOCATION_KIND, JOB_STATUS, PROPOSAL_KIND } from './schema';
-import type { DesignerRow, JobRow, RowCreate, Rows, RowStore, Table } from './schema';
+import { ALLOCATION_KIND, JOB_STATUS, PROPOSAL_DECISION, PROPOSAL_KIND } from './schema';
+import type { DesignerRow, JobRow, RowCreate, RowDelete, Rows, RowStore, RowWrite, Table } from './schema';
 
-// An in-memory stand-in for Dataverse: hands back the rows it was given, and the rows committed since.
+// An in-memory stand-in for Dataverse: hands back the rows it was given, as changed by the commits since.
 // Each commit is kept, so tests can see what was written and in how many operations.
-type FakeDataverse = RowStore & { commits: RowCreate[][] };
+type FakeDataverse = RowStore & { commits: RowWrite[][] };
 const fakeDataverse = (given: Partial<Rows>): FakeDataverse => {
-  const rows: Partial<Record<string, unknown[]>> = structuredClone(given);
-  const commits: RowCreate[][] = [];
+  const rows: Partial<Record<string, object[]>> = structuredClone(given);
+  const id = (table: string, row: object) => (row as Record<string, unknown>)[`${table}id`];
+  const commits: RowWrite[][] = [];
   return {
     commits,
     async rows<T extends Table>(table: T) {
-      return (rows[table] ?? []) as Rows[T];
+      return (rows[table] ?? []) as unknown as Rows[T];
     },
-    async commit(creates) {
-      commits.push(creates);
-      for (const c of creates) (rows[c.table] ??= []).push(c.row);
+    async commit(writes) {
+      commits.push(writes);
+      for (const w of writes) {
+        if ('row' in w) (rows[w.table] ??= []).push(w.row);
+        else rows[w.table] = (rows[w.table] ?? []).filter((r) => id(w.table, r) !== w.id);
+      }
     },
   };
 };
+
+const creates = (writes: RowWrite[]) => writes.filter((w): w is RowCreate => 'row' in w);
+const deletes = (writes: RowWrite[]) => writes.filter((w): w is RowDelete => !('row' in w));
+// Loading gives back rows in store order, so plans are compared piece by piece in a fixed order.
+const byPiece = (s: Schedule): Schedule => ({
+  ...s,
+  allocations: [...s.allocations].sort((a, b) =>
+    a.jobId.localeCompare(b.jobId) || a.kind.localeCompare(b.kind) || a.designerId.localeCompare(b.designerId) || a.day - b.day),
+});
 
 const adapterOver = (store: RowStore, w: PlanningWindow) => dataverseAdapter(store, w);
 
@@ -233,8 +246,8 @@ describe('Dataverse adapter', () => {
       await adapter.confirm({ change, settings: defaultSettings, proposal });
 
       expect(store.commits).toHaveLength(1);
-      expect(store.commits[0].map((c) => c.table)).toEqual(['obt_job', 'obt_plannedallocation', 'obt_plannedallocation', 'obt_reflowproposal']);
-      expect(store.commits[0][0].row).toMatchObject({
+      expect(store.commits[0].map((w) => w.table)).toEqual(['obt_job', 'obt_plannedallocation', 'obt_plannedallocation', 'obt_reflowproposal']);
+      expect(creates(store.commits[0])[0].row).toMatchObject({
         obt_jobid: 'U1', _obt_skill_value: 'skill-print', obt_deadline: '2026-11-04', obt_status: JOB_STATUS.accepted, obt_urgent: true,
       });
       expect(await adapter.load()).toEqual(proposal.schedule);
@@ -247,12 +260,14 @@ describe('Dataverse adapter', () => {
 
       await adapter.confirm({ change, settings: defaultSettings, proposal });
 
-      expect(store.commits[0][3].row).toEqual({
+      expect(creates(store.commits[0])[3].row).toEqual({
         obt_reflowproposalid: 'new-3',
         obt_name: 'Urgent Job "Small fix"',
         obt_kind: PROPOSAL_KIND.fits,
+        obt_decision: PROPOSAL_DECISION.approved,
         obt_change: JSON.stringify(change),
         obt_settings: JSON.stringify(defaultSettings),
+        obt_changeddesigners: JSON.stringify(['farah', 'gopal']),
         obt_summary: [
           '"Small fix": new → Gopal: 2026-11-03 3h · QC Farah: 2026-11-03 0.5h',
           '"Small fix" fits into free time without moving anything already planned.',
@@ -260,18 +275,85 @@ describe('Dataverse adapter', () => {
       });
     });
 
-    it('refuses a proposal that needs a reflow, and writes nothing', async () => {
+    // The keynote deck lands on Asha's full week, so her days are re-planned (the engine's walkthrough "urgent").
+    const keynote = () => urgent({
+      title: 'CEO keynote deck', designerId: 'asha', reviewerId: 'chitra', skill: 'presentation',
+      estimatedHours: 8, remainingHours: 8, deadline: 5,
+    });
+
+    it('approves a reflow: the moved pieces are replaced and the new Job added, in one commit', async () => {
       const { store, adapter } = seeded();
-      const change = urgent({ remainingHours: 40, estimatedHours: 40 });
-      const before = await adapter.load();
-      const proposal = proposeReflow(before, change, defaultSettings);
+      const change = keynote();
+      const proposal = proposeReflow(await adapter.load(), change, defaultSettings);
       expect(proposal.kind).toBe('reflow');
 
-      await expect(adapter.confirm({ change, settings: defaultSettings, proposal })).rejects.toThrow(
-        'Only a change that fits without moving planned work can be saved yet.',
-      );
-      expect(store.commits).toEqual([]);
+      await adapter.confirm({ change, settings: defaultSettings, proposal });
+
+      expect(store.commits).toHaveLength(1);
+      const writes = store.commits[0];
+      // Only pieces that differ go: J17 keeps its Wednesday 6.5h, and J9 and J19 keep Chitra's production.
+      expect(deletes(writes).map((w) => w.id).sort()).toEqual([
+        'J17-production-asha-5', 'J17-production-asha-6', 'J17-qc-chitra-7', 'J19-qc-asha-5',
+        'J3-production-asha-2', 'J3-production-asha-3', 'J3-production-asha-4', 'J3-production-asha-5', 'J3-qc-chitra-5',
+        'J9-qc-asha-3',
+      ]);
+      expect(creates(writes).map((w) => w.table)).toEqual([
+        ...Array(4 + 1 + 3 + 2).fill('obt_plannedallocation'), 'obt_job', ...Array(4).fill('obt_plannedallocation'), 'obt_reflowproposal',
+      ]);
+      expect(byPiece(await adapter.load())).toEqual(byPiece(proposal.schedule));
+    });
+
+    it('records an approved reflow with the Designers whose plans changed, for the notification flow', async () => {
+      const { store, adapter } = seeded();
+      const change = keynote();
+      const proposal = proposeReflow(await adapter.load(), change, defaultSettings);
+
+      await adapter.confirm({ change, settings: defaultSettings, proposal });
+
+      const audit = creates(store.commits[0]).find((w) => w.table === 'obt_reflowproposal')!.row;
+      expect(audit).toMatchObject({
+        obt_name: 'Urgent Job "CEO keynote deck"',
+        obt_kind: PROPOSAL_KIND.reflow,
+        obt_decision: PROPOSAL_DECISION.approved,
+        obt_changeddesigners: JSON.stringify(['asha', 'chitra']),
+      });
+      expect((audit as { obt_summary: string }).obt_summary.split('\n').slice(0, 2)).toEqual([
+        '"Annual report spreads": Asha: 2026-11-04 0.5h, 2026-11-05 5h, 2026-11-06 5.5h, 2026-11-09 5h · QC Chitra: 2026-11-09 2.5h'
+          + ' → Asha: 2026-11-06 3h, 2026-11-09 7h, 2026-11-10 6h · QC Chitra: 2026-11-11 2.5h',
+        '"Partner pitch deck": Chitra: 2026-11-03 1h, 2026-11-04 6h, 2026-11-05 5h · QC Asha: 2026-11-05 2h'
+          + ' → Chitra: 2026-11-03 1h, 2026-11-04 6h, 2026-11-05 5h · QC Asha: 2026-11-06 2h',
+      ]);
+    });
+
+    it('records a rejection, and changes nothing in the plan', async () => {
+      const { store, adapter } = seeded();
+      const change = keynote();
+      const before = await adapter.load();
+      const proposal = proposeReflow(before, change, defaultSettings);
+
+      await adapter.reject({ change, settings: defaultSettings, proposal });
+
+      expect(store.commits).toHaveLength(1);
+      expect(store.commits[0].map((w) => w.table)).toEqual(['obt_reflowproposal']);
+      expect(creates(store.commits[0])[0].row).toMatchObject({
+        obt_kind: PROPOSAL_KIND.reflow, obt_decision: PROPOSAL_DECISION.rejected, obt_changeddesigners: '[]',
+      });
       expect(await adapter.load()).toEqual(before);
+    });
+
+    it('refuses a proposal built on a plan that has changed since, and writes nothing', async () => {
+      const { store, adapter } = seeded();
+      const change = keynote();
+      const proposal = proposeReflow(await adapter.load(), change, defaultSettings);
+      // Someone else moves J3's QC block in the meantime.
+      await store.commit([{ table: 'obt_plannedallocation', id: 'J3-qc-chitra-5' }]);
+      const changed = await adapter.load();
+
+      await expect(adapter.confirm({ change, settings: defaultSettings, proposal })).rejects.toThrow(
+        'The plan for "Annual report spreads" has changed since this proposal was built. Build it again.',
+      );
+      expect(store.commits).toHaveLength(1);
+      expect(await adapter.load()).toEqual(changed);
     });
   });
 });

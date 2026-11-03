@@ -11,7 +11,7 @@ interface TimelineProps {
   division?: string; // show one Division only; empty shows all four
 }
 
-// A change the Lead has made, and the engine's proposal for it, waiting to be confirmed or cancelled.
+// A change the Lead has made, and the engine's proposal for it, waiting to be approved or rejected.
 type Pending = Confirmation;
 
 export function Timeline({ adapter, division }: TimelineProps): React.ReactElement {
@@ -21,6 +21,7 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
   const [adding, setAdding] = React.useState(false);
   const [pending, setPending] = React.useState<Pending | null>(null);
   const [saving, setSaving] = React.useState(false);
+  const [showCurrent, setShowCurrent] = React.useState(false); // show the current plan instead of the proposal
   const [saveError, setSaveError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
@@ -41,23 +42,26 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
     try {
       const settings = defaultSettings; // until ticket 07's settings surface
       setPending({ change, settings, proposal: proposeReflow(schedule, change, settings) });
+      setShowCurrent(false);
       setAdding(false);
       setSaveError(null);
     } catch (e) {
       setSaveError(messageOf(e));
     }
   };
-  // Cancelling drops the proposal: nothing was saved, so the plan is as it was.
+  // Cancelling a change that fits drops the proposal: nothing was saved, so the plan is as it was.
   const cancel = () => {
     setPending(null);
     setSaveError(null);
   };
-  const confirm = async () => {
+  // Approving saves the proposal; rejecting records the decision and leaves the plan alone. Either way the
+  // proposal is done with, and the plan reloads.
+  const decide = (save: (p: Pending) => Promise<void>) => async () => {
     if (!pending) return;
     setSaving(true);
     setSaveError(null);
     try {
-      await adapter.confirm(pending);
+      await save(pending);
       setPending(null);
       setReloads((n) => n + 1);
     } catch (e) {
@@ -67,7 +71,7 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
     }
   };
 
-  const shown = pending ? pending.proposal.schedule : schedule;
+  const shown = pending && !showCurrent ? pending.proposal.schedule : schedule;
   return (
     <div className="ct-root">
       {!pending && !adding && (
@@ -79,13 +83,21 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
         <UrgentJobForm schedule={schedule} division={division} onPropose={propose} onCancel={() => setAdding(false)} />
       )}
       {pending && (
-        <ProposalPanel pending={pending} saving={saving} onConfirm={confirm} onCancel={cancel} />
+        <ProposalPanel
+          pending={pending}
+          saving={saving}
+          showCurrent={showCurrent}
+          onShowCurrent={setShowCurrent}
+          onApprove={decide((p) => adapter.confirm(p))}
+          onReject={decide((p) => adapter.reject(p))}
+          onCancel={cancel}
+        />
       )}
       {saveError && <div className="ct-message ct-error">{saveError}</div>}
       <TimelineGrid
         schedule={shown}
         division={division}
-        proposed={new Set(pending?.proposal.changes.map((c) => c.jobId) ?? [])}
+        proposed={new Set(pending && !showCurrent ? pending.proposal.changes.map((c) => c.jobId) : [])}
       />
     </div>
   );
@@ -181,20 +193,25 @@ function UrgentJobForm({ schedule, division, onPropose, onCancel }: UrgentJobFor
 interface ProposalPanelProps {
   pending: Pending;
   saving: boolean;
-  onConfirm: () => void;
+  showCurrent: boolean;
+  onShowCurrent: (current: boolean) => void;
+  onApprove: () => void;
+  onReject: () => void;
   onCancel: () => void;
 }
 
-// Where the change lands, before and after, with the engine's notes. Only a proposal that fits can be
-// confirmed until reflows are built.
-function ProposalPanel({ pending, saving, onConfirm, onCancel }: ProposalPanelProps): React.ReactElement {
+// What the change does, before and after, with the Jobs At-risk afterwards and the engine's notes. A change that
+// fits is confirmed or cancelled; a reflow is approved or rejected, and the rejection is recorded.
+function ProposalPanel(props: ProposalPanelProps): React.ReactElement {
+  const { pending, saving, showCurrent, onShowCurrent, onApprove, onReject, onCancel } = props;
   const { proposal } = pending;
   const s = proposal.schedule;
   const fits = proposal.kind === 'fits';
   const outcomes = new Map(proposal.outcomes.map((o) => [o.jobId, o]));
+  const atRisk = proposal.outcomes.filter((o) => o.atRisk);
   return (
     <section className={`ct-panel ct-proposal ${fits ? 'ct-proposal-fits' : 'ct-proposal-reflow'}`}>
-      <h3>{fits ? 'Fits without moving anything' : 'Needs a reflow'}</h3>
+      <h3>{fits ? 'Fits without moving anything' : 'Reflow proposal'}</h3>
       <ul className="ct-notes">
         {proposal.notes.map((note) => <li key={note}>{note}</li>)}
       </ul>
@@ -210,10 +227,33 @@ function ProposalPanel({ pending, saving, onConfirm, onCancel }: ProposalPanelPr
           </div>
         );
       })}
-      {!fits && <p>The timeline can&apos;t build reflow proposals yet, so this change can&apos;t be saved.</p>}
+      {!fits && (atRisk.length === 0 ? <p>Every Job is on time with this reflow.</p> : (
+        <div>
+          Still At-risk with this reflow:
+          <ul>
+            {atRisk.map((o) => (
+              <li key={o.jobId}>
+                <strong>{s.jobs.find((j) => j.id === o.jobId)!.title}</strong>: {o.reasons.map(reasonText).join('; ')}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
       <div className="ct-actions">
-        {fits && <button type="button" onClick={onConfirm} disabled={saving}>{saving ? 'Saving…' : 'Confirm'}</button>}
-        <button type="button" onClick={onCancel} disabled={saving}>Cancel</button>
+        {fits ? (
+          <>
+            <button type="button" onClick={onApprove} disabled={saving}>{saving ? 'Saving…' : 'Confirm'}</button>
+            <button type="button" onClick={onCancel} disabled={saving}>Cancel</button>
+          </>
+        ) : (
+          <>
+            <button type="button" onClick={onApprove} disabled={saving}>{saving ? 'Saving…' : 'Approve'}</button>
+            <button type="button" onClick={onReject} disabled={saving}>Reject</button>
+          </>
+        )}
+        <label className="ct-compare">
+          <input type="checkbox" checked={showCurrent} onChange={(e) => onShowCurrent(e.target.checked)} /> Show the current plan
+        </label>
       </div>
     </section>
   );

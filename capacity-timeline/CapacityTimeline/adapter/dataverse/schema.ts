@@ -23,6 +23,8 @@ export const ALLOCATION_KIND = { production: 100000000, qc: 100000001 } as const
 
 export const PROPOSAL_KIND = { fits: 100000000, reflow: 100000001 } as const;
 
+export const PROPOSAL_DECISION = { approved: 100000000, rejected: 100000001 } as const;
+
 export interface DesignerRow {
   obt_designerid: string;
   obt_name: string;
@@ -87,15 +89,18 @@ export interface InterruptionRow {
   obt_hours: number;
 }
 
-// A proposal the Lead confirmed, kept for audit. Written, never read by the timeline. Who confirmed it and
+// A proposal the Lead approved or rejected, kept for audit. Written, never read by the timeline. Who decided and
 // when are the row's own Created By and Created On, which Dataverse sets.
 export interface ReflowProposalRow {
   obt_reflowproposalid: string;
   obt_name: string; // one line: what changed
   obt_kind: number; // PROPOSAL_KIND
+  obt_decision: number; // PROPOSAL_DECISION
   obt_change: string; // the engine's Change, as JSON
   obt_settings: string; // the PlanningSettings the proposal was built with, as JSON
   obt_summary: string; // each changed Job's plan before and after, then the proposal's notes, one per line
+  obt_changeddesigners: string; // ids of the Designers whose plans an approval changed, as a JSON array, for the
+  // notification flow; "[]" for a rejection
 }
 
 export interface Tables {
@@ -133,7 +138,7 @@ export const COLUMNS: { [T in Table]: (keyof Tables[T])[] } = {
   obt_interruption: ['obt_interruptionid', '_obt_designer_value', 'obt_date', 'obt_hours'],
 };
 
-// The tables the timeline writes to when the Lead confirms a proposal, and the rows it creates in them.
+// The tables the timeline writes to when the Lead approves or rejects a proposal, and the rows it creates in them.
 export interface WriteTables {
   obt_job: JobRow;
   obt_plannedallocation: PlannedAllocationRow;
@@ -141,6 +146,12 @@ export interface WriteTables {
 }
 export type WriteTable = keyof WriteTables;
 export type RowCreate = { [T in WriteTable]: { table: T; row: WriteTables[T] } }[WriteTable];
+// Approving a reflow deletes the planned allocations that moved.
+export interface RowDelete {
+  table: 'obt_plannedallocation';
+  id: string;
+}
+export type RowWrite = RowCreate | RowDelete;
 
 // How each written table's lookups are sent: `_<column>_value` becomes `<navigation property>@odata.bind`
 // pointing at a row in the target table. Navigation properties use the lookup's schema name, assumed here
@@ -170,9 +181,9 @@ export interface RowSource {
   rows<T extends Table>(table: T): Promise<Tables[T][]>;
 }
 
-// Where confirmed rows go. All of a commit's rows are created, or none are.
+// Where approved changes go. All of a commit's writes happen, or none do.
 export interface RowSink {
-  commit(creates: RowCreate[]): Promise<void>;
+  commit(writes: RowWrite[]): Promise<void>;
 }
 
 export type RowStore = RowSource & RowSink;

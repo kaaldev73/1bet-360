@@ -20,18 +20,77 @@ export function proposeReflow(current: Schedule, change: Change, settings: Plann
 
 // Fit first: the urgent Job and its QC block go into free time, around everything already planned. Since nothing
 // else moves, no other Job's outcome can change, so it fits when the new Job itself is on time.
-// Until reflows are built, a Job that doesn't fit is shown as it would land, late, and reported as needing one.
+// Otherwise it's a reflow that re-plans only the Job's Designer: see planTouched.
 function proposeUrgentJob(current: Schedule, job: Job, settings: PlanningSettings): Proposal {
   if (current.jobs.some((j) => j.id === job.id)) throw new Error(`There is already a Job "${job.id}"`);
   if (job.reviewerId === job.designerId) throw new Error('A Job\'s Reviewer can\'t be its own Designer');
   const added: Job = { ...job, urgent: true };
-  const placed = place(current, ledgerOf(current.allocations), added, settings);
-  const next: Schedule = { ...current, jobs: [...current.jobs, added], allocations: [...current.allocations, ...placed] };
-  const fits = !outcomeOf(next, added).atRisk;
-  const note = fits
-    ? `"${job.title}" fits into free time without moving anything already planned.`
-    : `"${job.title}" doesn't fit into free time before its deadline without moving planned work. It needs a reflow.`;
-  return proposal(fits ? 'fits' : 'reflow', current, next, [note]);
+  const withJob: Schedule = { ...current, jobs: [...current.jobs, added] };
+  const fitted: Schedule = {
+    ...withJob,
+    allocations: [...current.allocations, ...place(withJob, ledgerOf(current.allocations), added, settings)],
+  };
+  if (!outcomeOf(fitted, added).atRisk) {
+    return proposal('fits', current, fitted, [`"${job.title}" fits into free time without moving anything already planned.`]);
+  }
+  const touched = new Set([job.designerId]);
+  const next: Schedule = { ...withJob, allocations: planTouched(withJob, touched, settings) };
+  const opening = `"${job.title}" doesn't fit into free time before its deadline, so this reflow re-plans `
+    + `${namesOf(current, touched)}'s days. Everyone else's own work stays where it is.`;
+  return proposal('reflow', current, next, [opening, ...rippleNotes(current, next, touched)]);
+}
+
+// Touched-only ripple: only the touched Designers' days are re-planned, and everyone else's allocations stay
+// where they are. A touched Designer's Jobs are planned again in full, with their QC blocks going into their
+// Reviewers' free time. The QC blocks a touched Designer does for other Jobs are placed again, after those Jobs'
+// production, which stays put. Everything goes in earliest deadline first.
+function planTouched(s: Schedule, touched: Set<string>, settings: PlanningSettings): Allocation[] {
+  const active = activeJobs(s);
+  const replanned = new Set(active.filter((j) => touched.has(j.designerId)).map((j) => j.id));
+  const qcMoved = new Set(active.filter((j) => !replanned.has(j.id) && touched.has(j.reviewerId)).map((j) => j.id));
+  const kept = s.allocations.filter((a) => !replanned.has(a.jobId) && !(qcMoved.has(a.jobId) && a.kind === 'qc'));
+  const used = ledgerOf(kept);
+  const placed = byDeadline(active.filter((j) => replanned.has(j.id) || qcMoved.has(j.id))).flatMap((job) =>
+    replanned.has(job.id)
+      ? place(s, used, job, settings)
+      : placeQc(s, used, job, kept.filter((a) => a.jobId === job.id && a.kind === 'production')));
+  return [...kept, ...placed];
+}
+
+// Plain-English notes on a reflow's side effects: QC blocks landing in a frozen Reviewer's free time, and Jobs
+// that are At-risk afterwards.
+function rippleNotes(current: Schedule, next: Schedule, touched: Set<string>): string[] {
+  const title = (jobId: string) => next.jobs.find((j) => j.id === jobId)!.title;
+  const notes: string[] = [];
+  const changed = new Set(changesBetween(current, next).map((c) => c.jobId));
+  const qcFor = new Map<string, string[]>(); // frozen Reviewer -> changed Jobs whose QC block they now do
+  for (const a of next.allocations) {
+    if (a.kind !== 'qc' || touched.has(a.designerId) || !changed.has(a.jobId)) continue;
+    const jobs = qcFor.get(a.designerId) ?? [];
+    if (!jobs.includes(a.jobId)) qcFor.set(a.designerId, [...jobs, a.jobId]);
+  }
+  for (const [designerId, jobIds] of qcFor) {
+    const name = namesOf(next, new Set([designerId]));
+    const which = jobIds.length === 1 ? 'block' : 'blocks';
+    notes.push(`${name}'s own work doesn't move. The QC ${which} for ${listOf(jobIds.map((id) => `"${title(id)}"`))} `
+      + `go${jobIds.length === 1 ? 'es' : ''} into ${name}'s free time.`);
+  }
+  const wasAtRisk = new Set(outcomesOf(current).filter((o) => o.atRisk).map((o) => o.jobId));
+  const known = new Set(current.jobs.map((j) => j.id));
+  for (const o of outcomesOf(next).filter((x) => x.atRisk)) {
+    if (!known.has(o.jobId)) notes.push(`"${title(o.jobId)}" is still At-risk after the reflow.`);
+    else if (!wasAtRisk.has(o.jobId)) notes.push(`"${title(o.jobId)}" was on time, and is At-risk after the reflow.`);
+  }
+  return notes;
+}
+
+function namesOf(s: Schedule, designerIds: Set<string>): string {
+  return listOf(s.designers.filter((d) => designerIds.has(d.id)).map((d) => d.name));
+}
+
+// "a", "a and b", "a, b and c"
+function listOf(items: string[]): string {
+  return items.length <= 1 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
 }
 
 function proposal(kind: Proposal['kind'], current: Schedule, next: Schedule, notes: string[]): Proposal {
@@ -93,8 +152,13 @@ function planAll(s: Schedule, settings: PlanningSettings): Allocation[] {
 // on its Reviewer from the day production finishes. There is no QC block until all of the production fits.
 function place(s: Schedule, used: Used, job: Job, settings: PlanningSettings): Allocation[] {
   const production = fill(s, used, job, 'production', 0, settings.step);
-  if (total(production) < job.remainingHours - EPS) return production;
-  return [...production, ...fill(s, used, job, 'qc', lastDay(production)!, QC_STEP)];
+  return [...production, ...placeQc(s, used, job, production)];
+}
+
+// A Job's QC block on its Reviewer, from the day its production finishes. Nothing until all of the production fits.
+function placeQc(s: Schedule, used: Used, job: Job, production: Allocation[]): Allocation[] {
+  if (total(production) < job.remainingHours - EPS) return [];
+  return fill(s, used, job, 'qc', lastDay(production)!, QC_STEP);
 }
 
 function ledgerOf(allocations: Allocation[]): Used {

@@ -5,8 +5,8 @@ import type { Allocation, Change, Day, Designer, Job, Schedule } from '../../eng
 import type { Confirmation, ScheduleAdapter } from '../index';
 import { dateOfDay, dayOfDate, isWorkingDate, windowDays } from './calendar';
 import type { PlanningWindow } from './calendar';
-import { ALLOCATION_KIND, DIVISION, JOB_STATUS, PROPOSAL_KIND, TABLES } from './schema';
-import type { JobRow, PlannedAllocationRow, ReflowProposalRow, RowCreate, Rows, RowStore } from './schema';
+import { ALLOCATION_KIND, DIVISION, JOB_STATUS, PROPOSAL_DECISION, PROPOSAL_KIND, TABLES } from './schema';
+import type { JobRow, PlannedAllocationRow, ReflowProposalRow, Rows, RowStore, RowWrite } from './schema';
 
 export type { PlanningWindow } from './calendar';
 export type { RowSink, RowSource, RowStore } from './schema';
@@ -30,34 +30,76 @@ export function dataverseAdapter(store: RowStore, window: PlanningWindow, option
       return rowsToSchedule(Object.fromEntries(loaded) as Rows, window);
     },
 
-    // Creates the proposal's new Jobs, their planned allocations and the audit record in one commit.
-    // Only proposals that add Jobs without moving planned work can be saved until reflows are built.
+    // Writes an approved proposal in one commit: its new Jobs, the planned allocations that moved, and the audit
+    // record. Of each changed Job's stored pieces, only those that differ from the proposal are deleted, and only
+    // the proposal's new pieces are created. If a changed Job's stored pieces are no longer the ones the proposal
+    // started from, someone else has changed the plan since, and nothing is written.
     async confirm(confirmation) {
       const { proposal } = confirmation;
-      if (proposal.kind !== 'fits' || proposal.changes.some((c) => c.before !== null)) {
-        throw new Error('Only a change that fits without moving planned work can be saved yet.');
-      }
-      const skillIds = new Map((await store.rows('obt_skill')).map((r) => [r.obt_name, r.obt_skillid]));
+      const [stored, skills] = await Promise.all([store.rows('obt_plannedallocation'), store.rows('obt_skill')]);
+      const skillIds = new Map(skills.map((r) => [r.obt_name, r.obt_skillid]));
       const skillId = (name: string) => known(skillIds.get(name), `There's no Skill called "${name}"`);
-      const creates: RowCreate[] = [];
+      const writes: RowWrite[] = [];
+      const changed = new Set<string>(); // Designers whose plans this approval changes, for the notification flow
       for (const c of proposal.changes) {
         const job = proposal.schedule.jobs.find((j) => j.id === c.jobId)!;
-        creates.push({ table: 'obt_job', row: jobRow(job, window, skillId) });
-        for (const a of c.after) creates.push({ table: 'obt_plannedallocation', row: allocationRow(a, window, newId()) });
+        const rows = stored.filter((r) => r._obt_job_value === c.jobId && dayInWindow(window, r.obt_date) !== null);
+        if (!samePieces(rows.map((r) => rowPiece(r, window)), (c.before ?? []).map(pieceOf))) {
+          throw new Error(`The plan for "${job.title}" has changed since this proposal was built. Build it again.`);
+        }
+        if (c.before === null) writes.push({ table: 'obt_job', row: jobRow(job, window, skillId) });
+        const after = c.after.map(pieceOf);
+        const kept = new Set<number>(); // indexes into after of pieces already stored
+        for (const r of rows) {
+          const match = after.findIndex((piece, i) => !kept.has(i) && piece === rowPiece(r, window));
+          if (match >= 0) kept.add(match);
+          else {
+            writes.push({ table: 'obt_plannedallocation', id: r.obt_plannedallocationid });
+            changed.add(r._obt_designer_value);
+          }
+        }
+        c.after.forEach((a, i) => {
+          if (kept.has(i)) return;
+          writes.push({ table: 'obt_plannedallocation', row: allocationRow(a, window, newId()) });
+          changed.add(a.designerId);
+        });
       }
-      creates.push({ table: 'obt_reflowproposal', row: proposalRow(confirmation, window, newId()) });
-      await store.commit(creates);
+      writes.push({ table: 'obt_reflowproposal', row: proposalRow(confirmation, window, newId(), 'approved', [...changed].sort()) });
+      await store.commit(writes);
+    },
+
+    async reject(confirmation) {
+      await store.commit([{ table: 'obt_reflowproposal', row: proposalRow(confirmation, window, newId(), 'rejected', []) }]);
     },
   };
 }
 
+// The Day of a date inside the window, or null for weekends and dates outside it.
+function dayInWindow(window: PlanningWindow, iso: string): Day | null {
+  const day = dayOfDate(window, iso);
+  return isWorkingDate(iso) && day >= 0 && day < window.days ? day : null;
+}
+
+// A planned piece as a comparable string, e.g. "asha|3|production|5.5". Hours are compared to the hundredth,
+// as Dataverse stores them.
+function pieceOf(a: Allocation): string {
+  return `${a.designerId}|${a.day}|${a.kind}|${hundredths(a.hours)}`;
+}
+
+function rowPiece(r: PlannedAllocationRow, window: PlanningWindow): string {
+  return `${r._obt_designer_value}|${dayInWindow(window, r.obt_date)}|${known(KIND_OF.get(r.obt_kind), `Planned allocation "${r.obt_plannedallocationid}" has an unknown kind`)}|${hundredths(r.obt_hours)}`;
+}
+
+function hundredths(hours: number): number {
+  return Math.round(hours * 100) / 100;
+}
+
+function samePieces(a: string[], b: string[]): boolean {
+  return a.length === b.length && [...a].sort().join() === [...b].sort().join();
+}
+
 function rowsToSchedule(rows: Rows, window: PlanningWindow): Schedule {
   const days = windowDays(window);
-  // The Day of a date inside the window, or null for weekends and dates outside it.
-  const dayInWindow = (iso: string): Day | null => {
-    const day = dayOfDate(window, iso);
-    return isWorkingDate(iso) && day >= 0 && day < days.length ? day : null;
-  };
   const skillName = new Map(rows.obt_skill.map((r) => [r.obt_skillid, r.obt_name]));
 
   const designers: Designer[] = rows.obt_designer.map((r) => ({
@@ -87,7 +129,7 @@ function rowsToSchedule(rows: Rows, window: PlanningWindow): Schedule {
 
   const allocations: Allocation[] = [];
   for (const r of rows.obt_plannedallocation) {
-    const day = dayInWindow(r.obt_date);
+    const day = dayInWindow(window, r.obt_date);
     if (!loaded.has(r._obt_job_value) || day === null) continue;
     const kind = known(KIND_OF.get(r.obt_kind), `Planned allocation "${r.obt_plannedallocationid}" has an unknown kind`);
     allocations.push({ jobId: r._obt_job_value, designerId: r._obt_designer_value, day, hours: r.obt_hours, kind });
@@ -103,13 +145,13 @@ function rowsToSchedule(rows: Rows, window: PlanningWindow): Schedule {
 
   const holidays: Schedule['calendar']['holidays'] = {};
   for (const r of rows.obt_publicholiday) {
-    const day = dayInWindow(r.obt_date);
+    const day = dayInWindow(window, r.obt_date);
     if (day !== null) holidays[r.obt_office] = [...(holidays[r.obt_office] ?? []), day];
   }
 
   const interruptions: Schedule['interruptions'] = {};
   for (const r of rows.obt_interruption) {
-    const day = dayInWindow(r.obt_date);
+    const day = dayInWindow(window, r.obt_date);
     if (day === null) continue;
     const byDay = (interruptions[r._obt_designer_value] ??= {});
     byDay[day] = (byDay[day] ?? 0) + r.obt_hours;
@@ -193,7 +235,13 @@ function allocationRow(a: Allocation, window: PlanningWindow, id: string): Plann
 
 const NAME_LENGTH = 100; // a primary name column's default maximum
 
-function proposalRow({ change, settings, proposal }: Confirmation, window: PlanningWindow, id: string): ReflowProposalRow {
+function proposalRow(
+  { change, settings, proposal }: Confirmation,
+  window: PlanningWindow,
+  id: string,
+  decision: keyof typeof PROPOSAL_DECISION,
+  changedDesigners: string[],
+): ReflowProposalRow {
   const s = proposal.schedule;
   const title = (jobId: string) => s.jobs.find((j) => j.id === jobId)?.title ?? jobId;
   const name = (designerId: string) => s.designers.find((d) => d.id === designerId)?.name ?? designerId;
@@ -212,9 +260,11 @@ function proposalRow({ change, settings, proposal }: Confirmation, window: Plann
     obt_reflowproposalid: id,
     obt_name: changeName(change).slice(0, NAME_LENGTH),
     obt_kind: PROPOSAL_KIND[proposal.kind],
+    obt_decision: PROPOSAL_DECISION[decision],
     obt_change: JSON.stringify(change),
     obt_settings: JSON.stringify(settings),
     obt_summary: [...lines, ...proposal.notes].join('\n'),
+    obt_changeddesigners: JSON.stringify(changedDesigners),
   };
 }
 

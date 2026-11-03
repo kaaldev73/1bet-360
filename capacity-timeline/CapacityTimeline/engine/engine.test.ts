@@ -122,29 +122,82 @@ describe('an urgent Job', () => {
     expect(p.schedule.jobs.find((j) => j.id === 'U1')).toMatchObject({ urgent: true, deadline: 2 });
   });
 
-  it('needs a reflow when its production would finish after the deadline, and moves nothing', () => {
+  it('needs a reflow when it would finish after the deadline: its Designer\'s days are re-planned, earliest deadline first', () => {
     const before = current();
 
-    const p = urgent(before, job('U1', 'asha', 12, 0, { title: 'CEO note' }));
+    const p = urgent(before, job('U1', 'asha', 7, 0, { title: 'CEO note' }));
 
     expect(p.kind).toBe('reflow');
-    expect(p.schedule.allocations.filter((a) => a.jobId !== 'U1')).toEqual(before.allocations);
-    expect(p.outcomes.find((o) => o.jobId === 'U1')).toMatchObject({
-      atRisk: true, reasons: [{ kind: 'production-late' }, { kind: 'qc-late' }],
-    });
+    expect(plan(p)).toEqual([
+      'asha d0 U1 7h', 'reviewer d0 U1 QC 1.5h',
+      'asha d1 J1 4h', 'reviewer d1 J1 QC 1h',
+    ]);
+    expect(p.changes.map((c) => [c.jobId, c.before?.length ?? null, c.after.length])).toEqual([['J1', 2, 2], ['U1', null, 2]]);
+    expect(p.outcomes.filter((o) => o.atRisk)).toEqual([]);
     expect(p.notes).toEqual([
-      '"CEO note" doesn\'t fit into free time before its deadline without moving planned work. It needs a reflow.',
+      '"CEO note" doesn\'t fit into free time before its deadline, so this reflow re-plans asha\'s days. '
+        + 'Everyone else\'s own work stays where it is.',
+      'reviewer\'s own work doesn\'t move. The QC blocks for "CEO note" and "J1" go into reviewer\'s free time.',
     ]);
   });
 
-  it('needs a reflow when only its QC block would be late, because the Reviewer is full', () => {
-    // Ben reviews it, and his own Job fills Monday and Tuesday.
-    const s = replan(schedule([designer('asha'), designer('ben')], [job('B1', 'ben', 14, 4)])).schedule;
+  it('freezes Designers the change doesn\'t land on, so a QC block on a full Reviewer can stay late', () => {
+    // Ben reviews Asha's Jobs, and his own Job fills Monday.
+    const before = replan(schedule(
+      [designer('asha'), designer('ben')],
+      [job('J1', 'asha', 7, 4, { reviewerId: 'ben' }), job('B1', 'ben', 7, 4)],
+    )).schedule;
+    expect(plan({ schedule: before } as Proposal)).toEqual([
+      'ben d0 B1 7h', 'reviewer d0 B1 QC 1.5h', 'asha d0 J1 7h', 'ben d1 J1 QC 1.5h',
+    ]);
 
-    const p = urgent(s, job('U1', 'asha', 6, 1, { reviewerId: 'ben' }));
+    const p = urgent(before, job('U1', 'asha', 7, 0, { title: 'Rush', reviewerId: 'ben' }));
 
     expect(p.kind).toBe('reflow');
-    expect(p.outcomes.find((o) => o.jobId === 'U1')).toMatchObject({ finish: 0, qcFinish: 2, reasons: [{ kind: 'qc-late' }] });
+    expect(plan(p)).toEqual([
+      'ben d0 B1 7h', 'reviewer d0 B1 QC 1.5h',
+      'asha d0 U1 7h', 'ben d1 U1 QC 1.5h',
+      'asha d1 J1 7h', 'ben d1 J1 QC 1.5h',
+    ]);
+    expect(p.outcomes.filter((o) => o.atRisk).map((o) => [o.jobId, o.reasons])).toEqual([['U1', [{ kind: 'qc-late' }]]]);
+    expect(p.notes).toContain('"Rush" is still At-risk after the reflow.');
+  });
+
+  it('re-places the QC blocks its Designer does for others, after their production, which stays put', () => {
+    // Asha reviews Ben's B1. Her own J1 and the review share Monday.
+    const before = replan(schedule(
+      [designer('asha'), designer('ben')],
+      [job('B1', 'ben', 4, 1, { reviewerId: 'asha' }), job('J1', 'asha', 5, 4)],
+    )).schedule;
+    expect(plan({ schedule: before } as Proposal)).toEqual([
+      'ben d0 B1 4h', 'asha d0 B1 QC 1h', 'asha d0 J1 5h', 'reviewer d0 J1 QC 1h',
+    ]);
+
+    const p = urgent(before, job('U1', 'asha', 6, 0, { title: 'Rush' }));
+
+    expect(p.kind).toBe('reflow');
+    expect(plan(p)).toEqual([
+      'ben d0 B1 4h',
+      'asha d0 U1 6h', 'reviewer d0 U1 QC 1h',
+      'asha d0 B1 QC 1h',
+      'asha d1 J1 5h', 'reviewer d1 J1 QC 1h',
+    ]);
+    expect(p.changes.map((c) => c.jobId)).toEqual(['J1', 'U1']);
+  });
+
+  it('names the Jobs a reflow pushes past their deadline', () => {
+    const before = replan(schedule([designer('asha')], [job('J1', 'asha', 7, 2)])).schedule;
+
+    // 21h due Tuesday can't be on time, and it pushes J1 to Thursday, past its Wednesday deadline.
+    const p = urgent(before, job('U1', 'asha', 21, 1, { title: 'Big rush' }));
+
+    expect(p.kind).toBe('reflow');
+    expect(p.outcomes.filter((o) => o.atRisk).map((o) => o.jobId)).toEqual(['J1', 'U1']);
+    expect(p.notes.slice(1)).toEqual([
+      'reviewer\'s own work doesn\'t move. The QC blocks for "Big rush" and "J1" go into reviewer\'s free time.',
+      '"J1" was on time, and is At-risk after the reflow.',
+      '"Big rush" is still At-risk after the reflow.',
+    ]);
   });
 
   it('leaves the current plan untouched, so cancelling the proposal changes nothing', () => {

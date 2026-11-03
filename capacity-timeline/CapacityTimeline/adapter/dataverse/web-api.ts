@@ -1,9 +1,9 @@
 // Rows to and from Dataverse through the Web API. Dataverse applies the user's security role, so each user
-// only gets the rows they may read, and only a Lead may create planned allocations.
+// only gets the rows they may read, and only a Lead may create or delete planned allocations.
 // Not covered by tests: check it by hand in the dev environment.
 
 import { COLUMNS, ENTITY_SETS, LOOKUPS } from './schema';
-import type { RowCreate, RowStore, Table, Tables } from './schema';
+import type { RowCreate, RowStore, RowWrite, Table, Tables } from './schema';
 
 const PAGE_SIZE = 5000;
 const API = '/api/data/v9.2';
@@ -22,22 +22,26 @@ export function webApiStore(webAPI: ComponentFramework.WebApi): RowStore {
       return rows;
     },
 
-    // PCF's webAPI creates one row at a time, so a commit goes as a single $batch changeset, which Dataverse
+    // PCF's webAPI writes one row at a time, so a commit goes as a single $batch changeset, which Dataverse
     // applies all or nothing. The component runs inside the model-driven app, on the environment's own origin.
-    async commit(creates: RowCreate[]): Promise<void> {
-      if (!creates.length) return;
+    async commit(writes: RowWrite[]): Promise<void> {
+      if (!writes.length) return;
       const batch = `batch_${crypto.randomUUID()}`;
       const changeset = `changeset_${crypto.randomUUID()}`;
-      const parts = creates.map((c, i) => [
+      const parts = writes.map((w, i) => [
         `--${changeset}`,
         'Content-Type: application/http',
         'Content-Transfer-Encoding: binary',
         `Content-ID: ${i + 1}`,
         '',
-        `POST ${location.origin}${API}/${ENTITY_SETS[c.table]} HTTP/1.1`,
-        'Content-Type: application/json; type=entry',
-        '',
-        JSON.stringify(writeShape(c)),
+        ...('row' in w
+          ? [
+            `POST ${location.origin}${API}/${ENTITY_SETS[w.table]} HTTP/1.1`,
+            'Content-Type: application/json; type=entry',
+            '',
+            JSON.stringify(writeShape(w)),
+          ]
+          : [`DELETE ${location.origin}${API}/${ENTITY_SETS[w.table]}(${w.id}) HTTP/1.1`, '']),
       ].join('\r\n'));
       const body = [
         `--${batch}`,

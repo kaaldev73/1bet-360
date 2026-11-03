@@ -5,8 +5,8 @@ The ONEBET 360 capacity timeline, per ADR 0001 and `.scratch/capacity-timeline/s
 | Module | What it is |
 | --- | --- |
 | `engine/` | The planning engine. Pure: no Dataverse, React, clock or I/O. `index.ts` is its whole public interface; tests live at that seam only. |
-| `adapter/` | Where the `Schedule` comes from, and where confirmed proposals go. `fixtureAdapter()` serves the sample team and keeps confirmations in memory; `adapter/dataverse/` reads and writes the ONEBET 360 tables. No planning logic. |
-| `ui/` | The React timeline. Renders what the engine returns, and collects changes (so far, an urgent Job) for the Lead to confirm or cancel; no planning logic. |
+| `adapter/` | Where the `Schedule` comes from, and where approved proposals go. `fixtureAdapter()` serves the sample team and keeps confirmations in memory; `adapter/dataverse/` reads and writes the ONEBET 360 tables. No planning logic. |
+| `ui/` | The React timeline. Renders what the engine returns, and collects changes (so far, an urgent Job). The Lead confirms or cancels a change that fits, and approves or rejects a reflow. No planning logic. |
 
 `fixtures/sample-team.ts` is the prototype's invented team (8 Designers, 4 Divisions, 23 Jobs, 15 working days from Mon 2 Nov 2026), shared by the engine tests and the fixture adapter.
 
@@ -30,4 +30,4 @@ The harness fills the `division` input with a placeholder; clear it, or type a D
 
 `scheduleToRows` is the inverse mapping, and `seed.ts` uses it to build the sample team as rows. The round-trip tests in `dataverse.test.ts` load those rows through an in-memory fake and get back the same Schedule that the fixture adapter serves.
 
-When the Lead confirms a proposal, `confirm` creates its new Jobs, their planned allocations and an `obt_reflowproposal` audit record in one commit. Through the Web API, a commit is a single `$batch` changeset, so Dataverse saves all of it or none of it. Until reflows are built, only proposals that fit without moving planned work can be saved.
+When the Lead approves a proposal, `confirm` writes it in one commit: its new Jobs, the planned allocations that moved, and an `obt_reflowproposal` audit record. For each changed Job, only the stored pieces that differ from the proposal are deleted, and only the new pieces are created. If those stored pieces no longer match what the proposal started from, `confirm` refuses and writes nothing. `reject` writes only the audit record. Through the Web API, a commit is a single `$batch` changeset, so Dataverse saves all of it or none of it. The audit record's `obt_changeddesigners` lists the Designers whose plans an approval changed, for the notification flow.
