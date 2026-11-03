@@ -26,6 +26,6 @@ The harness fills the `division` input with a placeholder; clear it, or type a D
 
 ## Dataverse adapter
 
-`adapter/dataverse/schema.ts` is the reference for the tables the timeline reads (publisher prefix `obt_`): Designer, Skill, the Designer–Skill intersect, Job, Planned allocation, Leave, Regional public holiday and Interruption, with their columns and choice values. The adapter loads only Jobs that are accepted or in work in progress, along with their production allocations, and trims leave, holidays, Interruptions and allocations to the window. Deadlines keep their real working-day position, even outside the window.
+`adapter/dataverse/schema.ts` is the reference for the tables the timeline reads (publisher prefix `obt_`): Designer, Skill, the Designer–Skill intersect, Job, Planned allocation, Leave, Regional public holiday and Interruption, with their columns and choice values. The adapter loads only Jobs that are accepted or in work in progress, along with their production and QC block allocations, and trims leave, holidays, Interruptions and allocations to the window. Deadlines keep their real working-day position, even outside the window.
 
 `scheduleToRows` is the inverse mapping, and `seed.ts` uses it to build the sample team as rows. The round-trip tests in `dataverse.test.ts` load those rows through an in-memory fake and get back the same Schedule that the fixture adapter serves.

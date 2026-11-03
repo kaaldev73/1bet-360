@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { capacityOf, defaultSettings, outcomesOf, proposeReflow, utilization } from './index';
+import { capacityOf, defaultSettings, outcomesOf, proposeReflow, qcBlockHours, utilization } from './index';
 import type { Designer, Job, Proposal, Schedule } from './index';
 
 const designer = (id: string, more: Partial<Designer> = {}): Designer => ({
@@ -11,32 +11,38 @@ const job = (id: string, designerId: string, hours: number, deadline: number, mo
   estimatedHours: hours, remainingHours: hours, deadline, status: 'accepted', ...more,
 });
 
+// Jobs are reviewed by default by "reviewer", an M&A Designer in an office of their own, added when a Job needs them.
 const schedule = (designers: Designer[], jobs: Job[], more: Partial<Schedule> = {}): Schedule => ({
   calendar: { days: ['2026-11-02', '2026-11-03', '2026-11-04', '2026-11-05', '2026-11-06'], holidays: {} },
-  designers, jobs, leave: {}, interruptions: {}, allocations: [], ...more,
+  designers: jobs.some((j) => j.reviewerId === 'reviewer') && !designers.some((d) => d.id === 'reviewer')
+    ? [...designers, designer('reviewer', { division: 'M&A', office: 'Elsewhere' })]
+    : designers,
+  jobs, leave: {}, interruptions: {}, allocations: [], ...more,
 });
 
 const replan = (s: Schedule): Proposal => proposeReflow(s, { type: 'replan' }, defaultSettings);
 
-// One line per planned piece, e.g. "asha d0 J1 7h", for reading a plan at a glance
+// One line per planned piece, e.g. "asha d0 J1 7h" or "ben d1 J1 QC 1.5h", for reading a plan at a glance
 const plan = (p: Proposal) =>
-  p.schedule.allocations.map((a) => `${a.designerId} d${a.day} ${a.jobId} ${a.hours}h`);
+  p.schedule.allocations.map((a) => `${a.designerId} d${a.day} ${a.jobId}${a.kind === 'qc' ? ' QC' : ''} ${a.hours}h`);
 
 describe('replan', () => {
   it('splits a Job longer than a day across the Designer\'s working days', () => {
     const p = replan(schedule([designer('asha')], [job('J1', 'asha', 10, 4)]));
 
     expect(p.kind).toBe('reflow');
-    expect(plan(p)).toEqual(['asha d0 J1 7h', 'asha d1 J1 3h']);
+    expect(plan(p)).toEqual(['asha d0 J1 7h', 'asha d1 J1 3h', 'reviewer d1 J1 QC 1.5h']);
     expect(p.outcomes).toEqual([
-      { jobId: 'J1', designerId: 'asha', finish: 1, atRisk: false, reasons: [], pieces: 2 },
+      { jobId: 'J1', designerId: 'asha', finish: 1, qcFinish: 1, atRisk: false, reasons: [], pieces: 2 },
     ]);
   });
 
   it('marks a Job At-risk when production finishes after its deadline, and leaves the deadline alone', () => {
     const p = replan(schedule([designer('asha')], [job('J1', 'asha', 10, 0)]));
 
-    expect(p.outcomes[0]).toMatchObject({ finish: 1, atRisk: true, reasons: [{ kind: 'production-late' }] });
+    expect(p.outcomes[0]).toMatchObject({
+      finish: 1, qcFinish: 1, atRisk: true, reasons: [{ kind: 'production-late' }, { kind: 'qc-late' }],
+    });
     expect(p.schedule.jobs[0].deadline).toBe(0);
   });
 
@@ -44,14 +50,18 @@ describe('replan', () => {
     const p = replan(schedule([designer('asha')], [job('J1', 'asha', 40, 4)]));
 
     expect(p.outcomes[0]).toMatchObject({
-      finish: 4, atRisk: true, reasons: [{ kind: 'production-unplanned', hours: 5 }],
+      finish: 4, qcFinish: null, atRisk: true, reasons: [{ kind: 'production-unplanned', hours: 5 }],
     });
+    expect(plan(p).filter((line) => line.includes('QC'))).toEqual([]);
   });
 
   it('plans the earliest deadline first, as soon as possible', () => {
     const p = replan(schedule([designer('asha')], [job('later', 'asha', 4, 3), job('sooner', 'asha', 4, 1)]));
 
-    expect(plan(p)).toEqual(['asha d0 sooner 4h', 'asha d0 later 3h', 'asha d1 later 1h']);
+    expect(plan(p)).toEqual([
+      'asha d0 sooner 4h', 'reviewer d0 sooner QC 1h',
+      'asha d0 later 3h', 'asha d1 later 1h', 'reviewer d1 later QC 1h',
+    ]);
   });
 
   it('plans nothing on leave days or on public holidays for the Designer\'s office', () => {
@@ -62,15 +72,15 @@ describe('replan', () => {
     );
 
     expect(plan(replan(s))).toEqual([
-      'asha d1 J1 7h', 'asha d2 J1 3h',
-      'ben d0 J2 7h', 'ben d2 J2 3h',
+      'asha d1 J1 7h', 'asha d2 J1 3h', 'reviewer d2 J1 QC 1.5h',
+      'ben d0 J2 7h', 'ben d2 J2 3h', 'reviewer d2 J2 QC 1.5h',
     ]);
   });
 
   it('takes logged Interruptions off the day, and plans in half-hour pieces', () => {
     const s = schedule([designer('asha')], [job('J1', 'asha', 8, 4)], { interruptions: { asha: { 0: 1.25 } } });
 
-    expect(plan(replan(s))).toEqual(['asha d0 J1 5.5h', 'asha d1 J1 2.5h']);
+    expect(plan(replan(s))).toEqual(['asha d0 J1 5.5h', 'asha d1 J1 2.5h', 'reviewer d1 J1 QC 1.5h']);
   });
 
   it('skips a day whose free time is less than half an hour', () => {
@@ -78,8 +88,71 @@ describe('replan', () => {
 
     const p = replan(s);
 
-    expect(plan(p)).toEqual(['asha d0 J1 7h', 'asha d2 J1 1h']);
+    expect(plan(p)).toEqual(['asha d0 J1 7h', 'asha d2 J1 1h', 'reviewer d2 J1 QC 1.5h']);
     expect(p.outcomes[0]).toMatchObject({ finish: 2, pieces: 2, atRisk: false });
+  });
+});
+
+describe('QC blocks', () => {
+  it('are 15% of Estimated hours, rounded up to half an hour', () => {
+    const size = (estimatedHours: number) => qcBlockHours(job('J', 'asha', estimatedHours, 4));
+
+    expect([size(10), size(12), size(20), size(2), size(0.5)]).toEqual([1.5, 2, 3, 0.5, 0.5]);
+  });
+
+  it('go on the Reviewer\'s capacity, from the day production finishes, sized from Estimated hours', () => {
+    // J1 is in progress: 6h left of 20h estimated, so its QC block is 3h. Asha's spare hour on d0 isn't used for it.
+    const s = schedule(
+      [designer('asha'), designer('ben')],
+      [job('J1', 'asha', 20, 4, { remainingHours: 6, status: 'wip', reviewerId: 'ben' }), job('J2', 'ben', 7, 4)],
+    );
+
+    expect(plan(replan(s))).toEqual([
+      'asha d0 J1 6h', 'ben d0 J1 QC 3h',
+      'ben d0 J2 4h', 'ben d1 J2 3h', 'reviewer d1 J2 QC 1.5h',
+    ]);
+  });
+
+  it('never start before production finishes, even when the Reviewer is free earlier', () => {
+    const s = schedule([designer('asha'), designer('ben')], [job('J1', 'asha', 16, 4, { reviewerId: 'ben' })]);
+
+    expect(plan(replan(s))).toEqual(['asha d0 J1 7h', 'asha d1 J1 7h', 'asha d2 J1 2h', 'ben d2 J1 QC 2.5h']);
+  });
+
+  it('make a Job At-risk, with the reason "QC block late", when only the review finishes after the deadline', () => {
+    // Ben's own Job, due first, fills his Monday, so the QC block on Asha's Job waits for Tuesday.
+    const s = schedule(
+      [designer('asha'), designer('ben')],
+      [job('B1', 'ben', 7, 0), job('J1', 'asha', 7, 0, { reviewerId: 'ben' })],
+    );
+
+    const p = replan(s);
+
+    expect(plan(p)).toContain('ben d1 J1 QC 1.5h');
+    expect(p.outcomes.find((o) => o.jobId === 'J1')).toEqual({
+      jobId: 'J1', designerId: 'asha', finish: 0, qcFinish: 1, atRisk: true, reasons: [{ kind: 'qc-late' }], pieces: 1,
+    });
+  });
+
+  it('make a Job At-risk when the QC block does not fit in the planning window', () => {
+    const s = schedule(
+      [designer('asha'), designer('ben')],
+      [job('J1', 'asha', 10, 4, { reviewerId: 'ben' })],
+      { leave: { ben: [1, 2, 3, 4] } },
+    );
+
+    expect(replan(s).outcomes[0]).toMatchObject({
+      finish: 1, qcFinish: null, atRisk: true, reasons: [{ kind: 'qc-unplanned', hours: 1.5 }],
+    });
+  });
+
+  it('are split across the Reviewer\'s days in half-hour pieces when a day is nearly full', () => {
+    const s = schedule(
+      [designer('asha'), designer('ben')],
+      [job('B1', 'ben', 6, 0), job('J1', 'asha', 20, 4, { remainingHours: 7, reviewerId: 'ben' })],
+    );
+
+    expect(plan(replan(s)).filter((line) => line.includes('J1 QC'))).toEqual(['ben d0 J1 QC 1h', 'ben d1 J1 QC 2h']);
   });
 });
 
@@ -117,8 +190,10 @@ describe('utilization', () => {
     const u = utilization(replan(s).schedule);
 
     // asha 7 of 35h; ben 14 of 28h (one day of leave); Global 21 of 63h; dev nothing planned.
-    expect(u.designers).toEqual({ asha: 0.2, ben: 0.5, dev: 0 });
+    // The QC blocks (1.5h and 2.5h) count against their Reviewer: 4 of 35h.
+    expect(u.designers).toEqual({ asha: 0.2, ben: 0.5, dev: 0, reviewer: 4 / 35 });
     expect(u.divisions.Global).toBeCloseTo(1 / 3);
+    expect(u.divisions['M&A']).toBe(4 / 35);
     expect(u.divisions['Brand & Comms']).toBe(0);
   });
 
@@ -131,16 +206,20 @@ describe('utilization', () => {
 
 describe('outcomesOf', () => {
   it('reads At-risk Jobs off an existing plan without re-planning it', () => {
-    const s = schedule([designer('asha')], [job('J1', 'asha', 6, 1), job('J2', 'asha', 4, 4)], {
+    const s = schedule([designer('asha')], [job('J1', 'asha', 6, 1), job('J2', 'asha', 4, 4), job('J3', 'asha', 4, 4)], {
       allocations: [
         { jobId: 'J1', designerId: 'asha', day: 2, hours: 6, kind: 'production' },
+        { jobId: 'J1', designerId: 'reviewer', day: 2, hours: 1, kind: 'qc' },
         { jobId: 'J2', designerId: 'asha', day: 3, hours: 2, kind: 'production' },
+        { jobId: 'J3', designerId: 'asha', day: 0, hours: 4, kind: 'production' },
+        { jobId: 'J3', designerId: 'reviewer', day: 1, hours: 0.5, kind: 'qc' },
       ],
     });
 
     expect(outcomesOf(s)).toEqual([
-      { jobId: 'J1', designerId: 'asha', finish: 2, atRisk: true, reasons: [{ kind: 'production-late' }], pieces: 1 },
-      { jobId: 'J2', designerId: 'asha', finish: 3, atRisk: true, reasons: [{ kind: 'production-unplanned', hours: 2 }], pieces: 1 },
+      { jobId: 'J1', designerId: 'asha', finish: 2, qcFinish: 2, atRisk: true, reasons: [{ kind: 'production-late' }, { kind: 'qc-late' }], pieces: 1 },
+      { jobId: 'J2', designerId: 'asha', finish: 3, qcFinish: null, atRisk: true, reasons: [{ kind: 'production-unplanned', hours: 2 }], pieces: 1 },
+      { jobId: 'J3', designerId: 'asha', finish: 0, qcFinish: 1, atRisk: true, reasons: [{ kind: 'qc-unplanned', hours: 0.5 }], pieces: 1 },
     ]);
   });
 });

@@ -1,7 +1,7 @@
 import * as React from 'react';
 import type { ScheduleAdapter } from '../adapter';
-import { capacityOf, outcomesOf, utilization } from '../engine';
-import type { AtRiskReason, Day, Designer, Job, JobOutcome, Schedule } from '../engine';
+import { capacityOf, outcomesOf, qcBlockHours, utilization } from '../engine';
+import type { Allocation, AtRiskReason, Day, Designer, Job, JobOutcome, Schedule } from '../engine';
 
 // Renders the schedule. Every number shown comes from the engine; nothing here plans.
 
@@ -135,21 +135,26 @@ function DayCell({ schedule, designer, day, jobs, outcomes, hoveredJob, onHover 
       {pieces.map((a) => {
         const job = jobs.get(a.jobId)!;
         const outcome = outcomes.get(a.jobId);
-        const days = jobDays(schedule, a.jobId);
+        const days = jobDays(schedule, a.jobId, a.kind);
         const split = days.length > 1;
+        const qc = a.kind === 'qc';
         const classes = ['ct-piece'];
+        if (qc) classes.push('ct-piece-qc');
         if (outcome?.atRisk) classes.push('ct-piece-at-risk');
         if (hoveredJob === a.jobId) classes.push('ct-piece-linked');
         return (
           <div
-            key={a.jobId}
+            key={`${a.jobId}-${a.kind}`}
             className={classes.join(' ')}
             style={{ borderLeftColor: jobColour(a.jobId) }}
-            title={pieceTitle(schedule, job, outcome, days)}
+            title={pieceTitle(schedule, job, a.kind, outcome, days)}
             onMouseEnter={() => onHover(a.jobId)}
             onMouseLeave={() => onHover(null)}
           >
-            <span className="ct-piece-job">{job.title}</span>
+            <span className="ct-piece-job">
+              {qc && <span className="ct-qc-label">QC</span>}
+              {job.title}
+            </span>
             <span className="ct-piece-hours">
               {hours(a.hours)}
               {split && ` · ${days.indexOf(day) + 1} of ${days.length}`}
@@ -162,15 +167,23 @@ function DayCell({ schedule, designer, day, jobs, outcomes, hoveredJob, onHover 
   );
 }
 
-function jobDays(s: Schedule, jobId: string): Day[] {
-  return [...new Set(s.allocations.filter((a) => a.jobId === jobId).map((a) => a.day))].sort((a, b) => a - b);
+// The days a Job's production, or its QC block, is planned on.
+function jobDays(s: Schedule, jobId: string, kind: Allocation['kind']): Day[] {
+  const days = s.allocations.filter((a) => a.jobId === jobId && a.kind === kind).map((a) => a.day);
+  return [...new Set(days)].sort((a, b) => a - b);
 }
 
-function pieceTitle(s: Schedule, job: Job, outcome: JobOutcome | undefined, days: Day[]): string {
-  const lines = [
-    `${job.id}: ${job.title}`,
-    `Due ${dayLabel(s.calendar.days[job.deadline])} · ${hours(job.remainingHours)} still to do of ${hours(job.estimatedHours)} estimated`,
-  ];
+function pieceTitle(s: Schedule, job: Job, kind: Allocation['kind'], outcome: JobOutcome | undefined, days: Day[]): string {
+  const due = `Due ${dayLabel(s.calendar.days[job.deadline])}`;
+  const lines = kind === 'qc'
+    ? [
+      `QC block for ${job.id}: ${job.title}`,
+      `${designerName(s, job.designerId)}'s Job · ${due} · ${hours(qcBlockHours(job))} of peer QC`,
+    ]
+    : [
+      `${job.id}: ${job.title}`,
+      `${due} · ${hours(job.remainingHours)} still to do of ${hours(job.estimatedHours)} estimated`,
+    ];
   if (days.length > 1) lines.push(`Split across ${days.map((d) => dayLabel(s.calendar.days[d])).join(', ')}`);
   if (outcome?.atRisk) lines.push('At-risk: ' + outcome.reasons.map(reasonText).join('; '));
   return lines.join('\n');
@@ -182,6 +195,10 @@ function reasonText(r: AtRiskReason): string {
       return 'production finishes after the deadline';
     case 'production-unplanned':
       return `${hours(r.hours)} of production doesn't fit in the planning window`;
+    case 'qc-late':
+      return 'QC block finishes after the deadline';
+    case 'qc-unplanned':
+      return `${hours(r.hours)} of the QC block doesn't fit in the planning window`;
   }
 }
 

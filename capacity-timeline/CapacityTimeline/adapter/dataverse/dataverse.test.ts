@@ -20,7 +20,7 @@ const designerRow = (id: string, more: Partial<DesignerRow> = {}): DesignerRow =
 
 const jobRow = (id: string, designer: string, more: Partial<JobRow> = {}): JobRow => ({
   obt_jobid: id, obt_name: `Job ${id}`, _obt_designer_value: designer, _obt_reviewer_value: 'ben',
-  _obt_skill_value: 'sk-print', obt_jobtype: null, obt_estimatedhours: 10, obt_remaininghours: 10,
+  _obt_skill_value: 'sk-print', obt_jobtype: null, obt_estimatedhours: 10, obt_remaininghours: 10, obt_qcblockhours: null,
   obt_deadline: '2026-11-05', obt_status: JOB_STATUS.accepted, ...more,
 });
 
@@ -110,12 +110,12 @@ describe('Dataverse adapter', () => {
     expect(s.designers[0].productionCapacity).toBe(7);
   });
 
-  it('loads only Jobs still in production, and only their production pieces inside the window', async () => {
-    const piece = (id: string, job: string, date: string, kind: number = ALLOCATION_KIND.production) => ({
-      obt_plannedallocationid: id, _obt_job_value: job, _obt_designer_value: 'asha', obt_date: date, obt_hours: 2, obt_kind: kind,
+  it('loads only Jobs still in production, with their production and QC pieces inside the window', async () => {
+    const piece = (id: string, job: string, date: string, kind: number = ALLOCATION_KIND.production, designer = 'asha') => ({
+      obt_plannedallocationid: id, _obt_job_value: job, _obt_designer_value: designer, obt_date: date, obt_hours: 2, obt_kind: kind,
     });
     const source = fakeDataverse({
-      obt_designer: [designerRow('asha')],
+      obt_designer: [designerRow('asha'), designerRow('ben')],
       obt_skill: [{ obt_skillid: 'sk-print', obt_name: 'print' }],
       obt_job: [
         jobRow('accepted', 'asha'),
@@ -128,14 +128,17 @@ describe('Dataverse adapter', () => {
         piece('a2', 'wip', '2026-11-02'),
         piece('a3', 'wip', '2026-11-09'), // after the window
         piece('a4', 'done', '2026-11-03'),
-        piece('a5', 'accepted', '2026-11-04', ALLOCATION_KIND.qc), // QC blocks are planned from ticket 04
+        piece('a5', 'accepted', '2026-11-04', ALLOCATION_KIND.qc, 'ben'), // the QC block, on the Reviewer
+        piece('a6', 'in-qc', '2026-11-04', ALLOCATION_KIND.qc, 'ben'), // peer review QC Jobs aren't planned yet
       ],
     });
 
     const s = await dataverseAdapter(source, window).load();
 
     expect(s.jobs.map((j) => [j.id, j.status])).toEqual([['accepted', 'accepted'], ['wip', 'wip']]);
-    expect(s.allocations.map((a) => `${a.jobId} d${a.day}`)).toEqual(['accepted d0', 'wip d0']);
+    expect(s.allocations.map((a) => `${a.designerId} ${a.jobId} ${a.kind} d${a.day}`)).toEqual([
+      'asha accepted production d0', 'asha wip production d0', 'ben accepted qc d2',
+    ]);
   });
 
   it('reads dates that come back with a time part as the same day', async () => {
@@ -149,24 +152,34 @@ describe('Dataverse adapter', () => {
     expect(s.leave).toEqual({ asha: [1, 2] });
   });
 
-  it('refuses rows that point at a Skill or Division it does not know', async () => {
+  it('refuses rows that point at a Skill, Division or allocation kind it does not know', async () => {
     const unknownSkill = fakeDataverse({ obt_designer: [designerRow('asha')], obt_job: [jobRow('J1', 'asha')] });
     const unknownDivision = fakeDataverse({ obt_designer: [designerRow('asha', { obt_division: 42 })] });
+    const unknownKind = fakeDataverse({
+      obt_plannedallocation: [
+        { obt_plannedallocationid: 'a1', _obt_job_value: 'J1', _obt_designer_value: 'asha', obt_date: '2026-11-02', obt_hours: 1, obt_kind: 7 },
+      ],
+      obt_designer: [designerRow('asha')],
+      obt_skill: [{ obt_skillid: 'sk-print', obt_name: 'print' }],
+      obt_job: [jobRow('J1', 'asha')],
+    });
 
     await expect(dataverseAdapter(unknownSkill, window).load()).rejects.toThrow('Job "Job J1" needs a Skill');
     await expect(dataverseAdapter(unknownDivision, window).load()).rejects.toThrow('Designer "asha" has an unknown Division');
+    await expect(dataverseAdapter(unknownKind, window).load()).rejects.toThrow('Planned allocation "a1" has an unknown kind');
   });
 
   describe('round trip', () => {
     const load = (rows: Rows, w = window) => dataverseAdapter(fakeDataverse(rows), w).load();
 
-    it('loads the sample team\'s seed data as the same timeline the fixture shows', async () => {
+    it('loads the sample team\'s seed data as the same timeline the fixture shows, QC blocks included', async () => {
       const seeded = await load(sampleTeamSeed(), SAMPLE_WINDOW);
 
       expect(seeded).toEqual(await fixtureAdapter.load());
+      expect(seeded.allocations.filter((a) => a.kind === 'qc')).toHaveLength(23);
     });
 
-    it('keeps leave across a weekend, Interruptions, deadlines beyond the window and the stored plan', async () => {
+    it('keeps leave across a weekend, Interruptions, deadlines beyond the window, and the stored plan', async () => {
       const s = await fixtureAdapter.load();
       const changed = {
         ...s,

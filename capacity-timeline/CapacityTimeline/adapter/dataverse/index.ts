@@ -13,7 +13,9 @@ export type { RowSource } from './schema';
 export { webApiRows } from './web-api';
 
 const DEFAULT_PRODUCTION_CAPACITY = 7;
-// The timeline plans production only, so Jobs past work in progress aren't loaded (QC blocks arrive in 04).
+// Allocation kind choice values back to the engine's kinds.
+const KIND_OF = new Map<number, Allocation['kind']>(Object.entries(ALLOCATION_KIND).map(([kind, value]) => [value, kind as Allocation['kind']]));
+// Only Jobs still in production are planned, with their QC blocks. Jobs already in peer review QC wait for ticket 12.
 const PRODUCTION_STATUSES = new Set<number>([JOB_STATUS.accepted, JOB_STATUS.workInProgress]);
 
 export function dataverseAdapter(source: RowSource, window: PlanningWindow): ScheduleAdapter {
@@ -61,8 +63,9 @@ function rowsToSchedule(rows: Rows, window: PlanningWindow): Schedule {
   const allocations: Allocation[] = [];
   for (const r of rows.obt_plannedallocation) {
     const day = dayInWindow(r.obt_date);
-    if (r.obt_kind !== ALLOCATION_KIND.production || !loaded.has(r._obt_job_value) || day === null) continue;
-    allocations.push({ jobId: r._obt_job_value, designerId: r._obt_designer_value, day, hours: r.obt_hours, kind: 'production' });
+    if (!loaded.has(r._obt_job_value) || day === null) continue;
+    const kind = known(KIND_OF.get(r.obt_kind), `Planned allocation "${r.obt_plannedallocationid}" has an unknown kind`);
+    allocations.push({ jobId: r._obt_job_value, designerId: r._obt_designer_value, day, hours: r.obt_hours, kind });
   }
 
   // Leave, holidays and Interruptions outside the window, or on weekends, don't affect what's shown.
@@ -119,9 +122,10 @@ export function scheduleToRows(s: Schedule, window: PlanningWindow): Rows {
       obt_remaininghours: j.remainingHours,
       obt_deadline: date(j.deadline),
       obt_status: j.status === 'wip' ? JOB_STATUS.workInProgress : JOB_STATUS.accepted,
+      obt_qcblockhours: null,
     })),
     obt_plannedallocation: s.allocations.map((a) => ({
-      obt_plannedallocationid: `${a.jobId}-${a.designerId}-${a.day}`,
+      obt_plannedallocationid: `${a.jobId}-${a.kind}-${a.designerId}-${a.day}`,
       _obt_job_value: a.jobId,
       _obt_designer_value: a.designerId,
       obt_date: date(a.day),

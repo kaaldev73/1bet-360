@@ -51,6 +51,7 @@ export interface JobRow {
   obt_remaininghours: number;
   obt_deadline: string;
   obt_status: number; // JOB_STATUS
+  obt_qcblockhours: number | null; // QC block size the Lead entered; not read until ticket 12's Lead-entered option
 }
 
 export interface PlannedAllocationRow {
@@ -108,7 +109,7 @@ export const COLUMNS: { [T in Table]: (keyof Tables[T])[] } = {
   obt_designer_skill: ['obt_designerid', 'obt_skillid'],
   obt_job: [
     'obt_jobid', 'obt_name', '_obt_designer_value', '_obt_reviewer_value', '_obt_skill_value', 'obt_jobtype',
-    'obt_estimatedhours', 'obt_remaininghours', 'obt_deadline', 'obt_status',
+    'obt_estimatedhours', 'obt_remaininghours', 'obt_deadline', 'obt_status', 'obt_qcblockhours',
   ],
   obt_plannedallocation: [
     'obt_plannedallocationid', '_obt_job_value', '_obt_designer_value', 'obt_date', 'obt_hours', 'obt_kind',

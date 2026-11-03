@@ -26,7 +26,7 @@ export interface Job {
   skill: string;
   estimatedHours: number;
   remainingHours: number; // production hours still to do
-  deadline: Day; // production must be done by the end of this day
+  deadline: Day; // production and the QC block must be done by the end of this day
   status: JobStatus;
 }
 
@@ -35,7 +35,7 @@ export interface Allocation {
   designerId: string;
   day: Day;
   hours: number;
-  kind: 'production';
+  kind: 'production' | 'qc'; // production on the Job's Designer, the QC block on its Reviewer
 }
 
 export interface Schedule {
@@ -57,12 +57,15 @@ export type Change = { type: 'replan' };
 
 export type AtRiskReason =
   | { kind: 'production-late' } // production finishes after the deadline
-  | { kind: 'production-unplanned'; hours: number }; // hours that don't fit in the planning window
+  | { kind: 'production-unplanned'; hours: number } // hours that don't fit in the planning window
+  | { kind: 'qc-late' } // the QC block finishes after the deadline
+  | { kind: 'qc-unplanned'; hours: number }; // QC block hours that don't fit in the planning window
 
 export interface JobOutcome {
   jobId: string;
   designerId: string;
   finish: Day | null; // last production day
+  qcFinish: Day | null; // last QC block day
   atRisk: boolean;
   reasons: AtRiskReason[];
   pieces: number; // production days used

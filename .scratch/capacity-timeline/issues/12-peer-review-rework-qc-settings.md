@@ -15,4 +15,5 @@ Spec: `.scratch/capacity-timeline/spec.md`. Primary source: the `prototype/reflo
 - [ ] The Planning settings record gains the QC timing, QC size and Rework options. Defaults: up front · 15% fraction · queue
 - [ ] With "entered by the Lead", the Job's QC block hours field is used
 - [ ] Moving a Job to peer review QC, or recording a failed review, in the app produces a fit or a Reflow proposal
+- [ ] Jobs already in peer review QC load from Dataverse with their QC allocations and show on the Reviewer's row (from 04: the adapter skips them today, so a Reviewer's row looks free during QC that's already under way)
 - [ ] Engine tests show each option producing a different proposal on the same input (the prototype's Q4 and Q6 walkthroughs, including Rework at the front pre-empting the Reviewer's in-progress Job)
