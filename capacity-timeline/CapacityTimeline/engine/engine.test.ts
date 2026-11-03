@@ -141,7 +141,7 @@ describe('an urgent Job', () => {
     ]);
   });
 
-  it('freezes Designers the change doesn\'t land on, so a QC block on a full Reviewer can stay late', () => {
+  it('pulls in a full Reviewer when freezing them would leave the Job At-risk, and says who and why', () => {
     // Ben reviews Asha's Jobs, and his own Job fills Monday.
     const before = replan(schedule(
       [designer('asha'), designer('ben')],
@@ -153,13 +153,35 @@ describe('an urgent Job', () => {
 
     const p = urgent(before, job('U1', 'asha', 7, 0, { title: 'Rush', reviewerId: 'ben' }));
 
+    // Frozen, Ben could only review Rush on Tuesday, a day late. Re-planning his days too puts the review first.
     expect(p.kind).toBe('reflow');
     expect(plan(p)).toEqual([
-      'ben d0 B1 7h', 'reviewer d0 B1 QC 1.5h',
-      'asha d0 U1 7h', 'ben d1 U1 QC 1.5h',
+      'asha d0 U1 7h', 'ben d0 U1 QC 1.5h',
+      'ben d0 B1 5.5h', 'ben d1 B1 1.5h', 'reviewer d1 B1 QC 1.5h',
       'asha d1 J1 7h', 'ben d1 J1 QC 1.5h',
     ]);
+    expect(p.outcomes.filter((o) => o.atRisk)).toEqual([]);
+    expect(p.pulledIn).toEqual([{ designerId: 'ben', forJobs: ['U1'] }]);
+    expect(p.notes).toEqual([
+      '"Rush" doesn\'t fit into free time before its deadline, so this reflow re-plans asha\'s days. '
+        + 'Everyone else\'s own work stays where it is.',
+      'ben\'s own work moves too, to keep "Rush" on time.',
+      'reviewer\'s own work doesn\'t move. The QC block for "B1" goes into reviewer\'s free time.',
+    ]);
+  });
+
+  it('pulls in no one when that wouldn\'t save a Job, and leaves the Reviewer frozen', () => {
+    // Ben's own Job is due Monday too, so re-planning him can't make room for Rush's review that day.
+    const before = replan(schedule(
+      [designer('asha'), designer('ben')],
+      [job('J1', 'asha', 7, 4, { reviewerId: 'ben' }), job('B1', 'ben', 7, 0)],
+    )).schedule;
+
+    const p = urgent(before, job('U1', 'asha', 7, 0, { title: 'Rush', reviewerId: 'ben' }));
+
     expect(p.outcomes.filter((o) => o.atRisk).map((o) => [o.jobId, o.reasons])).toEqual([['U1', [{ kind: 'qc-late' }]]]);
+    expect(p.pulledIn).toEqual([]);
+    expect(plan(p).filter((line) => line.includes('B1'))).toEqual(['ben d0 B1 7h', 'reviewer d0 B1 QC 1.5h']);
     expect(p.notes).toContain('"Rush" is still At-risk after the reflow.');
   });
 
@@ -215,6 +237,93 @@ describe('an urgent Job', () => {
     expect(() => urgent(current(), job('U1', 'asha', 2, 4, { reviewerId: 'asha' }))).toThrow(
       'A Job\'s Reviewer can\'t be its own Designer',
     );
+  });
+});
+
+describe('reassignment', () => {
+  // Asha's J1 fills Monday. Ben, in her Division, has a short Job and most of Monday free.
+  const team = (more: Designer[] = [], jobs: Job[] = []) =>
+    schedule([designer('asha'), designer('ben'), ...more], [job('J1', 'asha', 7, 0), job('B1', 'ben', 2, 4), ...jobs]);
+  const current = (s: Schedule = team()) => replan(s).schedule;
+  const urgent = (s: Schedule, u: Job, settings: PlanningSettings = defaultSettings): Proposal =>
+    proposeReflow(s, { type: 'urgent-job', job: u }, settings);
+  const rush = job('U1', 'asha', 5, 0, { title: 'Rush' });
+
+  it('moves an At-risk Job into the free time of someone in its Designer\'s Division, whose own work stays put', () => {
+    const p = urgent(current(), rush);
+
+    expect(p.kind).toBe('reflow');
+    expect(plan(p)).toEqual([
+      'ben d0 B1 2h', 'reviewer d0 B1 QC 0.5h',
+      'asha d0 J1 7h', 'reviewer d0 J1 QC 1.5h',
+      'ben d0 U1 5h', 'reviewer d0 U1 QC 1h',
+    ]);
+    expect(p.outcomes.filter((o) => o.atRisk)).toEqual([]);
+    expect(p.schedule.jobs.find((j) => j.id === 'U1')).toMatchObject({ designerId: 'ben' });
+    expect(p.changes.map((c) => [c.jobId, c.reassigned])).toEqual([['U1', { from: 'asha', to: 'ben' }]]);
+    expect(p.pulledIn).toEqual([]);
+    expect(p.notes).toEqual([
+      '"Rush" doesn\'t fit into free time before its deadline, so this reflow re-plans asha\'s days. '
+        + 'Everyone else\'s own work stays where it is.',
+      '"Rush" moves from asha to ben, into ben\'s free time.',
+      'reviewer\'s own work doesn\'t move. The QC block for "Rush" goes into reviewer\'s free time.',
+    ]);
+  });
+
+  it('offers the Job only to someone with its Skill who isn\'t its Reviewer, outside the Division only when the scope allows', () => {
+    // Gopal, in Business Optimization, is free all week and has every Skill.
+    const s = current(team([designer('gopal', { division: 'Business Optimization', skills: ['print', 'motion'] })]));
+    const takerOf = (u: Job, scope: PlanningSettings['scope']) =>
+      urgent(s, u, { ...defaultSettings, scope }).schedule.jobs.find((j) => j.id === 'U1')!.designerId;
+
+    const reviewedByBen = { ...rush, reviewerId: 'ben' };
+    const motion = { ...rush, skill: 'motion' };
+
+    expect([takerOf(rush, 'division'), takerOf(rush, 'any-division')]).toEqual(['ben', 'ben']);
+    expect([takerOf(reviewedByBen, 'division'), takerOf(reviewedByBen, 'any-division')]).toEqual(['asha', 'gopal']);
+    expect([takerOf(motion, 'division'), takerOf(motion, 'any-division')]).toEqual(['asha', 'gopal']);
+  });
+
+  it('keeps the Job with its Designer when moving it wouldn\'t make it any less late', () => {
+    // Ben is full until Wednesday, so Rush would be two days late in his free time, against one day with Asha.
+    // Putting Rush ahead of Ben's own Job would save it, but a reassigned Job only gets the receiver's free time.
+    const s = current(schedule([designer('asha'), designer('ben')], [job('J1', 'asha', 7, 0), job('B1', 'ben', 14, 4)]));
+
+    const p = urgent(s, rush);
+
+    expect(p.changes.map((c) => [c.jobId, c.reassigned])).toEqual([['U1', undefined]]);
+    expect(p.outcomes.find((o) => o.jobId === 'U1')).toMatchObject({ designerId: 'asha', finish: 1, atRisk: true });
+  });
+
+  it('moves a Job that stays At-risk when that makes it less late', () => {
+    // 10h due Monday is late anywhere. With Asha it finishes Wednesday; Ben's free afternoon gets it done Tuesday.
+    const s = current(schedule([designer('asha'), designer('ben')], [job('J1', 'asha', 7, 0), job('B1', 'ben', 4, 4)]));
+
+    const p = urgent(s, job('U1', 'asha', 10, 0, { title: 'Big rush' }));
+
+    expect(p.changes.map((c) => [c.jobId, c.reassigned])).toEqual([['U1', { from: 'asha', to: 'ben' }]]);
+    expect(p.outcomes.find((o) => o.jobId === 'U1')).toMatchObject({ designerId: 'ben', finish: 1, atRisk: true });
+  });
+
+  it('leaves a Job in progress with its Designer unless the Lead marked it Critical', () => {
+    // Asha's half-done W1 fills Monday, its deadline. A 3h Interruption pushes part of it to Tuesday; Ben is free.
+    const s = (critical: boolean) => current(schedule([designer('asha'), designer('ben')], [
+      job('W1', 'asha', 7, 0, { estimatedHours: 10, status: 'wip', critical }),
+    ]));
+    const interrupt = (critical: boolean) =>
+      proposeReflow(s(critical), { type: 'interruption', designerId: 'asha', day: 0, hours: 3 }, defaultSettings);
+
+    expect(interrupt(false).changes.map((c) => [c.jobId, c.reassigned])).toEqual([['W1', undefined]]);
+    expect(interrupt(false).outcomes[0]).toMatchObject({ designerId: 'asha', finish: 1, atRisk: true });
+    expect(interrupt(true).changes.map((c) => [c.jobId, c.reassigned])).toEqual([['W1', { from: 'asha', to: 'ben' }]]);
+    expect(interrupt(true).outcomes[0]).toMatchObject({ designerId: 'ben', finish: 0, atRisk: false });
+  });
+
+  it('moves nothing when the scope is reshuffling the Designer\'s own days only', () => {
+    const p = urgent(current(), rush, { ...defaultSettings, scope: 'designer' });
+
+    expect(p.changes.map((c) => [c.jobId, c.reassigned])).toEqual([['U1', undefined]]);
+    expect(p.outcomes.filter((o) => o.atRisk).map((o) => o.jobId)).toEqual(['U1']);
   });
 });
 
@@ -357,12 +466,12 @@ describe('planning settings', () => {
     ({ jobId, designerId, day, hours, kind });
 
   it('are recorded on every proposal', () => {
-    const settings: PlanningSettings = { priority: 'keep-order', preemptInProgress: true, step: 1, contiguous: true };
+    const settings: PlanningSettings = { ...defaultSettings, priority: 'keep-order', preemptInProgress: true, step: 1, contiguous: true };
     const s = schedule([designer('asha')], [job('J1', 'asha', 4, 4)]);
 
     expect(proposeReflow(s, { type: 'replan' }, settings).settings).toEqual(settings);
     expect(urgent(s, job('U1', 'asha', 2, 4), settings).settings).toEqual(settings);
-    expect(defaultSettings).toEqual({ priority: 'deadline', preemptInProgress: false, step: 0.5, contiguous: false });
+    expect(defaultSettings).toEqual({ priority: 'deadline', preemptInProgress: false, step: 0.5, contiguous: false, scope: 'division' });
   });
 
   describe('contiguity', () => {

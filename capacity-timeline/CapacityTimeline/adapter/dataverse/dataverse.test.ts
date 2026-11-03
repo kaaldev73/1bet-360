@@ -5,7 +5,7 @@ import { fixtureAdapter } from '../fixture';
 import { dataverseAdapter, scheduleToRows } from './index';
 import type { PlanningWindow } from './index';
 import { sampleTeamSeed, SAMPLE_WINDOW } from './seed';
-import { ALLOCATION_KIND, JOB_STATUS, PRIORITY, PROPOSAL_DECISION, PROPOSAL_KIND, SPLIT_STEP } from './schema';
+import { ALLOCATION_KIND, JOB_STATUS, PRIORITY, PROPOSAL_DECISION, PROPOSAL_KIND, REASSIGN_SCOPE, SPLIT_STEP } from './schema';
 import type {
   DesignerRow, JobRow, PlanningSettingsRow, RowCreate, RowDelete, Rows, RowStore, RowWrite, Table, Tables,
 } from './schema';
@@ -206,18 +206,23 @@ describe('Dataverse adapter', () => {
   describe('Planning settings', () => {
     const settingsRow = (more: Partial<PlanningSettingsRow> = {}): PlanningSettingsRow => ({
       obt_planningsettingsid: 'ps1', obt_name: 'Design Capability', obt_priority: PRIORITY['keep-order'],
-      obt_preemptinprogress: true, obt_splitstep: SPLIT_STEP.whole, obt_contiguous: true, ...more,
+      obt_preemptinprogress: true, obt_splitstep: SPLIT_STEP.whole, obt_contiguous: true,
+      obt_reassignscope: REASSIGN_SCOPE['any-division'], ...more,
     });
 
     it('loads the one Planning settings record for the Design Capability', async () => {
       const adapter = adapterOver(fakeDataverse({ obt_planningsettings: [settingsRow()] }), window);
 
-      expect(await adapter.loadSettings()).toEqual({ priority: 'keep-order', preemptInProgress: true, step: 1, contiguous: true });
+      expect(await adapter.loadSettings()).toEqual({
+        priority: 'keep-order', preemptInProgress: true, step: 1, contiguous: true, scope: 'any-division',
+      });
     });
 
     it('uses the defaults when there is no record yet, or a column is blank', async () => {
       expect(await adapterOver(fakeDataverse({}), window).loadSettings()).toEqual(defaultSettings);
-      const blank = settingsRow({ obt_priority: null, obt_preemptinprogress: null, obt_splitstep: null, obt_contiguous: null });
+      const blank = settingsRow({
+        obt_priority: null, obt_preemptinprogress: null, obt_splitstep: null, obt_contiguous: null, obt_reassignscope: null,
+      });
       expect(await adapterOver(fakeDataverse({ obt_planningsettings: [blank] }), window).loadSettings()).toEqual(defaultSettings);
     });
 
@@ -228,11 +233,22 @@ describe('Dataverse adapter', () => {
       expect([await step(SPLIT_STEP.half), await step(SPLIT_STEP.whole), await step(SPLIT_STEP.any)]).toEqual([0.5, 1, 0]);
     });
 
+    it('reads every reassignment scope', async () => {
+      const scope = async (value: number) =>
+        (await adapterOver(fakeDataverse({ obt_planningsettings: [settingsRow({ obt_reassignscope: value })] }), window).loadSettings()).scope;
+
+      expect([
+        await scope(REASSIGN_SCOPE.division), await scope(REASSIGN_SCOPE.designer), await scope(REASSIGN_SCOPE['any-division']),
+      ]).toEqual(['division', 'designer', 'any-division']);
+    });
+
     it('refuses more than one record, or a choice it does not know, rather than plan with the wrong rules', async () => {
       const two = fakeDataverse({ obt_planningsettings: [settingsRow(), settingsRow({ obt_planningsettingsid: 'ps2' })] });
       await expect(adapterOver(two, window).loadSettings()).rejects.toThrow('There is more than one Planning settings record');
       const odd = fakeDataverse({ obt_planningsettings: [settingsRow({ obt_priority: 7 })] });
       await expect(adapterOver(odd, window).loadSettings()).rejects.toThrow('Planning settings has an unknown priority order');
+      const oddScope = fakeDataverse({ obt_planningsettings: [settingsRow({ obt_reassignscope: 7 })] });
+      await expect(adapterOver(oddScope, window).loadSettings()).rejects.toThrow('Planning settings has an unknown reassignment scope');
     });
 
     it('saves a Lead\'s settings onto the existing record, in one commit', async () => {
@@ -245,7 +261,10 @@ describe('Dataverse adapter', () => {
       expect(store.commits).toEqual([[{
         table: 'obt_planningsettings',
         id: 'ps1',
-        update: { obt_priority: PRIORITY.deadline, obt_preemptinprogress: false, obt_splitstep: SPLIT_STEP.any, obt_contiguous: false },
+        update: {
+          obt_priority: PRIORITY.deadline, obt_preemptinprogress: false, obt_splitstep: SPLIT_STEP.any, obt_contiguous: false,
+          obt_reassignscope: REASSIGN_SCOPE.division,
+        },
       }]]);
       expect(await adapter.loadSettings()).toEqual(settings);
     });
@@ -253,7 +272,7 @@ describe('Dataverse adapter', () => {
     it('creates the record the first time a Lead saves settings', async () => {
       const store = fakeDataverse({});
       const adapter = dataverseAdapter(store, window, { newId: () => 'new-1' });
-      const settings: PlanningSettings = { priority: 'keep-order', preemptInProgress: false, step: 0.5, contiguous: true };
+      const settings: PlanningSettings = { priority: 'keep-order', preemptInProgress: false, step: 0.5, contiguous: true, scope: 'designer' };
 
       await adapter.saveSettings(settings);
 
@@ -261,7 +280,7 @@ describe('Dataverse adapter', () => {
         table: 'obt_planningsettings',
         row: {
           obt_planningsettingsid: 'new-1', obt_name: 'Design Capability', obt_priority: PRIORITY['keep-order'],
-          obt_preemptinprogress: false, obt_splitstep: SPLIT_STEP.half, obt_contiguous: true,
+          obt_preemptinprogress: false, obt_splitstep: SPLIT_STEP.half, obt_contiguous: true, obt_reassignscope: REASSIGN_SCOPE.designer,
         },
       }]);
       expect(await adapter.loadSettings()).toEqual(settings);
@@ -393,6 +412,32 @@ describe('Dataverse adapter', () => {
         '"Partner pitch deck": Chitra: 2026-11-03 1h, 2026-11-04 6h, 2026-11-05 5h · QC Asha: 2026-11-05 2h'
           + ' → Chitra: 2026-11-03 1h, 2026-11-04 6h, 2026-11-05 5h · QC Asha: 2026-11-06 2h',
       ]);
+    });
+
+    it('approves a reassignment: the Job gets its new Designer, with its pieces, in one commit', async () => {
+      // Asha's J1 fills Monday, its deadline. A 4h Interruption leaves it late, and Ben, in her Division, is free.
+      const store = fakeDataverse({
+        obt_designer: [designerRow('asha'), designerRow('ben'), designerRow('chitra')],
+        obt_skill: [{ obt_skillid: 'sk-print', obt_name: 'print' }],
+        obt_designer_skill: ['asha', 'ben', 'chitra'].map((d) => ({ obt_designerid: d, obt_skillid: 'sk-print' })),
+        obt_job: [jobRow('J1', 'asha', { obt_estimatedhours: 7, obt_remaininghours: 7, obt_deadline: '2026-11-02', _obt_reviewer_value: 'chitra' })],
+        obt_plannedallocation: [
+          { obt_plannedallocationid: 'a1', _obt_job_value: 'J1', _obt_designer_value: 'asha', obt_date: '2026-11-02', obt_hours: 7, obt_kind: ALLOCATION_KIND.production },
+          { obt_plannedallocationid: 'a2', _obt_job_value: 'J1', _obt_designer_value: 'chitra', obt_date: '2026-11-02', obt_hours: 1.5, obt_kind: ALLOCATION_KIND.qc },
+        ],
+      });
+      const adapter = dataverseAdapter(store, window, { newId: () => 'new' });
+      const change: Change = { type: 'interruption', designerId: 'asha', day: 0, hours: 4 };
+      const proposal = proposeReflow(await adapter.load(), change, defaultSettings);
+      expect(proposal.changes.map((c) => c.reassigned)).toEqual([{ from: 'asha', to: 'ben' }]);
+
+      await adapter.confirm({ change, proposal });
+
+      expect(store.commits).toHaveLength(1);
+      expect(store.commits[0].filter((w) => w.table === 'obt_job')).toEqual([{ table: 'obt_job', id: 'J1', update: { _obt_designer_value: 'ben' } }]);
+      expect(byPiece(await adapter.load())).toEqual(byPiece(proposal.schedule));
+      const audit = creates(store.commits[0]).find((w) => w.table === 'obt_reflowproposal')!.row;
+      expect(audit).toMatchObject({ obt_changeddesigners: JSON.stringify(['asha', 'ben']) });
     });
 
     it('saves an Interruption that fits: the Interruption and the audit record, in one commit', async () => {

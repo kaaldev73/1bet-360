@@ -29,6 +29,8 @@ export const PRIORITY = { deadline: 100000000, 'keep-order': 100000001 } as cons
 
 export const SPLIT_STEP = { half: 100000000, whole: 100000001, any: 100000002 } as const;
 
+export const REASSIGN_SCOPE = { division: 100000000, designer: 100000001, 'any-division': 100000002 } as const;
+
 export interface DesignerRow {
   obt_designerid: string;
   obt_name: string;
@@ -116,6 +118,7 @@ export interface PlanningSettingsRow {
   obt_preemptinprogress: boolean | null; // blank is no
   obt_splitstep: number | null; // SPLIT_STEP; blank is half hours
   obt_contiguous: boolean | null; // blank is no: split Jobs may skip days
+  obt_reassignscope: number | null; // REASSIGN_SCOPE; blank is the same Division
 }
 
 export interface Tables {
@@ -156,6 +159,7 @@ export const COLUMNS: { [T in Table]: (keyof Tables[T])[] } = {
   obt_interruption: ['obt_interruptionid', '_obt_designer_value', 'obt_date', 'obt_hours'],
   obt_planningsettings: [
     'obt_planningsettingsid', 'obt_name', 'obt_priority', 'obt_preemptinprogress', 'obt_splitstep', 'obt_contiguous',
+    'obt_reassignscope',
   ],
 };
 
@@ -176,12 +180,10 @@ export interface RowDelete {
   table: 'obt_plannedallocation';
   id: string;
 }
-// Saving Planning settings changes the existing record's columns.
-export interface RowUpdate {
-  table: 'obt_planningsettings';
-  id: string;
-  update: Partial<PlanningSettingsRow>;
-}
+// Saving Planning settings changes the existing record's columns. Approving a reassignment changes a Job's Designer.
+export type RowUpdate =
+  | { table: 'obt_planningsettings'; id: string; update: Partial<PlanningSettingsRow> }
+  | { table: 'obt_job'; id: string; update: Pick<JobRow, '_obt_designer_value'> };
 export type RowWrite = RowCreate | RowDelete | RowUpdate;
 
 // How each written table's lookups are sent: `_<column>_value` becomes `<navigation property>@odata.bind`

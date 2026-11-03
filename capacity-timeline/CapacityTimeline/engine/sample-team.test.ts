@@ -65,9 +65,24 @@ describe('the sample team, planned from scratch', () => {
 // Three groups of settings the invariants run under.
 const settingsCases: [string, PlanningSettings][] = [
   ['default settings', defaultSettings],
-  ['keep-order, pre-emption, whole hours, contiguous', { priority: 'keep-order', preemptInProgress: true, step: 1, contiguous: true }],
+  ['keep-order, pre-emption, whole hours, contiguous', { ...defaultSettings, priority: 'keep-order', preemptInProgress: true, step: 1, contiguous: true }],
   ['deadline, any amount, contiguous', { ...defaultSettings, step: 0, contiguous: true }],
+  ['any Division', { ...defaultSettings, scope: 'any-division' }],
 ];
+
+// A reassignment goes to someone with the Job's Skill who isn't its Reviewer, within scope, and never moves a Job in
+// progress (the sample team has no Critical Jobs).
+const expectWorkableMoves = (current: Schedule, p: Proposal, settings: PlanningSettings, label: string) => {
+  const designer = (id: string) => current.designers.find((d) => d.id === id)!;
+  for (const c of p.changes.filter((x) => x.reassigned)) {
+    const job = p.schedule.jobs.find((j) => j.id === c.jobId)!;
+    const { from, to } = c.reassigned!;
+    expect(settings.scope, `${label} ${job.id}`).not.toBe('designer');
+    expect([designer(to).skills.includes(job.skill), to === job.reviewerId], `${label} ${job.id}`).toEqual([true, false]);
+    if (settings.scope === 'division') expect(designer(to).division, `${label} ${job.id}`).toBe(designer(from).division);
+    expect(current.jobs.find((j) => j.id === job.id)?.status ?? 'accepted', `${label} ${job.id}`).toBe('accepted');
+  }
+};
 
 const urgentJob = (id: string, title: string, designerId: string, reviewerId: string, skill: string, hours: number, deadline: number): Job => ({
   id, title, designerId, reviewerId, skill, estimatedHours: hours, remainingHours: hours, deadline, status: 'accepted',
@@ -154,6 +169,7 @@ describe('an urgent Job on the sample team', () => {
     for (const u of urgents) {
       const p = addUrgent(current, u, settings);
       expect(p.settings, u.id).toEqual(settings);
+      expectWorkableMoves(current, p, settings, u.id);
       if (settings.contiguous) expectContiguous(p.schedule, u.id);
       if (!settings.preemptInProgress) {
         // Jobs in progress don't move.
@@ -164,9 +180,11 @@ describe('an urgent Job on the sample team', () => {
         expect(p.schedule.allocations.filter((a) => a.jobId !== u.id), u.id).toEqual(current.allocations);
         expect(p.changes.map((c) => c.jobId), u.id).toEqual([u.id]);
       } else {
-        // Untouched Designers keep every piece, except QC blocks they do for the touched Designer's Jobs.
+        // Designers who weren't touched or pulled in keep every piece, except QC blocks they do for the touched
+        // Designers' Jobs.
+        const inPlay = new Set([u.designerId, ...p.pulledIn.map((x) => x.designerId)]);
         const frozen = (s: Schedule) => s.allocations.filter((a) =>
-          a.designerId !== u.designerId && a.jobId !== u.id && designerOf.get(a.jobId) !== u.designerId);
+          !inPlay.has(a.designerId) && a.jobId !== u.id && !inPlay.has(designerOf.get(a.jobId)!));
         expect(frozen(p.schedule), u.id).toEqual(frozen(current));
       }
       expect(p.schedule.jobs.map((j) => [j.id, j.deadline]).slice(0, -1), u.id).toEqual(current.jobs.map((j) => [j.id, j.deadline]));
@@ -191,6 +209,87 @@ describe('an urgent Job on the sample team', () => {
   });
 });
 
+// The prototype's walkthroughs "surge" (Q5) and "ripple", re-run with touched-only ripple.
+describe('reassignment on the sample team', () => {
+  const current = () => replan(sampleTeam()).schedule;
+  // A 16h board pack for Asha, reviewed by Chitra, due Fri 6 Nov. Global is full; Business Optimization has spare time.
+  const boardPack = urgentJob('U3', 'Board pack', 'asha', 'chitra', 'print', 16, 4);
+  const surge = (scope: PlanningSettings['scope']) => addUrgent(current(), boardPack, { ...defaultSettings, scope });
+  const moves = (p: Proposal) => p.changes.filter((c) => c.reassigned).map((c) => [c.jobId, c.reassigned]);
+
+  it('surge, reshuffle only: the board pack stays with Asha and is At-risk, finishing Monday', () => {
+    const p = surge('designer');
+
+    expect(moves(p)).toEqual([]);
+    expect(p.pulledIn).toEqual([]);
+    expect(planOf(p, 'asha').filter((line) => line.includes('U3'))).toEqual(['d2 U3 0.5h', 'd3 U3 7h', 'd4 U3 7h', 'd5 U3 1.5h']);
+    expect(atRiskOf(p)).toEqual([['U3', ['production-late', 'qc-late']]]);
+    expect(p.changes.map((c) => c.jobId)).toEqual(['J3', 'J6', 'J9', 'J17', 'J19', 'U3']);
+  });
+
+  it('surge, same Division: Ben is the only one who could take it, and he is full until Tuesday, so it stays with Asha', () => {
+    // Chitra has the Skill but is its Reviewer. In Ben's free time the board pack would finish Thu 12 Nov, later than
+    // Asha's Monday, so the move isn't proposed.
+    const p = surge('division');
+
+    expect(moves(p)).toEqual([]);
+    expect(p.schedule).toEqual(surge('designer').schedule);
+    expect(atRiskOf(p)).toEqual([['U3', ['production-late', 'qc-late']]]);
+  });
+
+  it('surge, any Division: the board pack goes to Farah\'s free time, and Chitra is pulled in to review it on time', () => {
+    const p = surge('any-division');
+
+    // The prototype's numbers for "surge" re-run with touched-only ripple: Farah's 4h, 5.5h and 6.5h of free time on
+    // Tue to Thu, and Chitra's review on Thu 5 Nov once her days are re-planned.
+    expect(moves(p)).toEqual([['U3', { from: 'asha', to: 'farah' }]]);
+    // Farah's own work doesn't move.
+    expect(planOf(p, 'farah').filter((line) => !line.includes('U3'))).toEqual(planOf({ schedule: current() } as Proposal, 'farah'));
+    expect(planOf(p, 'farah').filter((line) => line.includes('U3'))).toEqual(['d1 U3 4h', 'd2 U3 5.5h', 'd3 U3 6.5h']);
+    expect(p.pulledIn).toEqual([{ designerId: 'chitra', forJobs: ['U3'] }]);
+    expect(planOf(p, 'chitra').filter((line) => line.includes('U3'))).toEqual(['d3 U3 QC 2.5h']);
+    expect(atRiskOf(p)).toEqual([]);
+    expect(p.notes).toEqual([
+      '"Board pack" doesn\'t fit into free time before its deadline, so this reflow re-plans Asha\'s days. '
+        + 'Everyone else\'s own work stays where it is.',
+      '"Board pack" moves from Asha to Farah, into Farah\'s free time.',
+      'Chitra\'s own work moves too, to keep "Board pack" on time.',
+    ]);
+  });
+
+  it('ripple: the board pack moves 5 Jobs with touched-only ripple: its own, and Asha\'s and Chitra\'s around Chitra\'s review', () => {
+    const p = surge('any-division');
+
+    expect(p.changes.map((c) => c.jobId)).toEqual(['J3', 'J9', 'J17', 'J19', 'U3']);
+    // The prototype's days for the two re-planned Designers.
+    expect(planOf(p, 'asha')).toEqual([
+      'd0 J1 6h', 'd0 J2 1h',
+      'd1 J7 QC 1.5h', 'd1 J2 5.5h',
+      'd2 J5 QC 1h', 'd2 J2 5.5h', 'd2 J3 0.5h',
+      'd3 J3 7h',
+      'd4 J6 QC 1.5h', 'd4 J9 QC 2h', 'd4 J3 3.5h',
+      'd5 J3 5h', 'd5 J17 2h',
+      'd6 J17 7h',
+      'd7 J19 QC 1.5h', 'd7 J17 5h',
+    ]);
+    expect(planOf(p, 'chitra')).toEqual([
+      'd0 J1 QC 2h', 'd0 J7 4h',
+      'd1 J7 1h', 'd1 J8 4h', 'd1 J9 1h',
+      'd2 J9 6h',
+      'd3 U3 QC 2.5h', 'd3 J9 3.5h',
+      'd4 J9 1.5h', 'd4 J19 4.5h',
+      'd5 J3 QC 2.5h', 'd5 J19 3.5h',
+      'd7 J19 2h', 'd7 J17 QC 2.5h',
+    ]);
+    // Everyone else keeps every piece.
+    const others = (s: Schedule) => s.allocations
+      .filter((a) => !['asha', 'chitra', 'farah'].includes(a.designerId))
+      .map((a) => `${a.designerId} d${a.day} ${a.jobId} ${a.kind} ${a.hours}h`)
+      .sort();
+    expect(others(p.schedule)).toEqual(others(current()));
+  });
+});
+
 // The prototype's walkthroughs Q1 to Q3: each planning setting gives a different proposal on the same input.
 describe('planning settings on the sample team', () => {
   const current = () => replan(sampleTeam()).schedule;
@@ -211,8 +310,11 @@ describe('planning settings on the sample team', () => {
       'd0 J1 6h', 'd0 U1 1h', 'd1 J7 QC 1.5h', 'd1 U1 5.5h', 'd2 U1 1.5h', 'd2 J2 5.5h',
       'd3 J2 6.5h', 'd3 J5 QC 0.5h', 'd4 J5 QC 0.5h',
     ]);
-    expect(atRisk(keepOrder)).toEqual([['J2', ['qc-late']], ['J5', ['qc-late']]]);
-    expect(keepOrder.notes).toContain('"Brand refresh brochure" was on time, and is At-risk after the reflow.');
+    // Ben's frozen days have no room left to review the brochure by Friday, so he is pulled in to keep it on time.
+    expect(keepOrder.pulledIn).toEqual([{ designerId: 'ben', forJobs: ['J2'] }]);
+    expect(atRisk(keepOrder)).toEqual([['J5', ['qc-late']]]);
+    expect(keepOrder.notes).toContain('Ben\'s own work moves too, to keep "Brand refresh brochure" on time.');
+    expect(keepOrder.notes).toContain('"Social post set (x6)" was on time, and is At-risk after the reflow.');
   });
 
   it('Q1: with pre-emption, the investor deck in progress slips, and Asha\'s late review makes Chitra\'s Town hall deck At-risk', () => {
@@ -224,12 +326,11 @@ describe('planning settings on the sample team', () => {
       expect(preempted.changes.map((c) => c.jobId), jobId).toContain(jobId);
     }
     expect(planOf(preempted, 'asha').slice(0, 4)).toEqual(['d0 U1 7h', 'd1 U1 1h', 'd1 J1 6h', 'd2 J7 QC 1.5h']);
-    expect(atRisk(preempted)).toEqual([
-      ['J1', ['qc-late']], ['J2', ['qc-late']], ['J5', ['qc-late']], ['J7', ['qc-late']],
-    ]);
-    // Chitra's own work still doesn't move: it's her Town hall deck's review, on Asha, that is late.
-    const own = (p: Proposal) => planOf(p, 'chitra').filter((line) => !line.includes('QC'));
-    expect(own(preempted)).toEqual(own(kept));
+    // Ben and Chitra are pulled in so their reviews of the brochure and the investor deck still make Tuesday and Friday.
+    // Nothing saves the Town hall deck: its review is Asha's, and she is busy with the keynote deck.
+    expect(preempted.pulledIn).toEqual([{ designerId: 'ben', forJobs: ['J2'] }, { designerId: 'chitra', forJobs: ['J1'] }]);
+    expect(atRisk(preempted)).toEqual([['J5', ['qc-late']], ['J7', ['qc-late']]]);
+    expect(preempted.notes).toContain('"Town hall deck" was on time, and is At-risk after the reflow.');
   });
 
   it('Q1: pre-emption changes nothing when, earliest deadline first, the urgent Job waits anyway', () => {
@@ -358,12 +459,14 @@ describe('planning invariants: less capacity on the sample team', () => {
 
     it.each(changes)('%s', (_, change, touchedOf) => {
       const p = proposeReflow(current, change, settings);
-      const touched = new Set(touchedOf(current));
+      expectWorkableMoves(current, p, settings, 'capacity change');
+      const touched = new Set([...touchedOf(current), ...p.pulledIn.map((x) => x.designerId)]);
       const designerOf = new Map(current.jobs.map((j) => [j.id, j.designerId]));
       const after = p.schedule;
 
       expect(after.jobs).toEqual(current.jobs);
-      // A Designer the change doesn't touch keeps every piece of their own work, and the QC blocks they do for it.
+      // A Designer the change doesn't touch, and who isn't pulled in, keeps every piece of their own work, and the QC
+      // blocks they do for it.
       const frozen = (s: Schedule) => s.allocations.filter((a) => !touched.has(a.designerId) && !touched.has(designerOf.get(a.jobId)!));
       expect(frozen(after)).toEqual(frozen(current));
       for (const a of after.allocations) {

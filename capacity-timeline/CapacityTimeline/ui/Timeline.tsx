@@ -357,6 +357,14 @@ function SettingsForm({ settings, pending, saving, onSave, onCancel }: SettingsF
         <input type="checkbox" checked={draft.contiguous} onChange={(e) => set({ contiguous: e.target.checked })} />
         {' '}A split Job must be contiguous (no skipped days)
       </label>
+      <label>
+        Reassign Jobs to{' '}
+        <select value={draft.scope} onChange={(e) => set({ scope: e.target.value as PlanningSettings['scope'] })}>
+          <option value="division">{SETTING_LABELS.scope.division}</option>
+          <option value="designer">{SETTING_LABELS.scope.designer}</option>
+          <option value="any-division">{SETTING_LABELS.scope['any-division']}</option>
+        </select>
+      </label>
       {pending && <p>Saving discards the pending proposal and builds it again with these settings.</p>}
       <div className="ct-actions">
         <button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
@@ -369,15 +377,21 @@ function SettingsForm({ settings, pending, saving, onSave, onCancel }: SettingsF
 const SETTING_LABELS = {
   priority: { deadline: 'Earliest deadline first', 'keep-order': 'Keep the current order, urgent Jobs to the front' },
   step: { 0.5: 'Half hours', 1: 'Whole hours', 0: 'Any amount' },
+  scope: {
+    division: 'Others in the same Division',
+    designer: 'No one: no reassignment',
+    'any-division': 'Others in any Division',
+  },
 } as const;
 
-// e.g. "earliest deadline first · no pre-emption · half-hour pieces · may skip days"
+// e.g. "earliest deadline first · no pre-emption · half-hour pieces · may skip days · reassign within the Division"
 function describeSettings(s: PlanningSettings): string {
   return [
     s.priority === 'deadline' ? 'earliest deadline first' : 'current order, urgent Jobs to the front',
     s.preemptInProgress ? 'urgent work may pre-empt Jobs in progress' : 'no pre-emption',
     s.step === 0.5 ? 'half-hour pieces' : s.step === 1 ? 'whole-hour pieces' : 'pieces of any size',
     s.contiguous ? 'split Jobs contiguous' : 'split Jobs may skip days',
+    s.scope === 'division' ? 'reassign within the Division' : s.scope === 'designer' ? 'no reassignment' : 'reassign to any Division',
   ].join(' · ');
 }
 
@@ -407,12 +421,30 @@ function ProposalPanel(props: ProposalPanelProps): React.ReactElement {
       <ul className="ct-notes">
         {proposal.notes.map((note) => <li key={note}>{note}</li>)}
       </ul>
+      {proposal.pulledIn.length > 0 && (
+        <div>
+          Also re-planned, to keep Jobs on time:
+          <ul>
+            {proposal.pulledIn.map((x) => (
+              <li key={x.designerId}>
+                <strong>{designerName(s, x.designerId)}</strong>, for{' '}
+                {x.forJobs.map((id) => s.jobs.find((j) => j.id === id)!.title).join(', ')}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {proposal.changes.map((c) => {
         const job = s.jobs.find((j) => j.id === c.jobId)!;
         const outcome = outcomes.get(c.jobId);
         return (
           <div key={c.jobId} className="ct-change">
             <strong>{job.title}</strong> (due {dayLabel(s.calendar.days[job.deadline])})
+            {c.reassigned && (
+              <div className="ct-reassigned">
+                Reassigned: {designerName(s, c.reassigned.from)} → {designerName(s, c.reassigned.to)}
+              </div>
+            )}
             <div>Before: {c.before === null ? 'new Job' : describePieces(s, c.before)}</div>
             <div>After: {describePieces(s, c.after)}</div>
             {outcome?.atRisk && <div className="ct-error">At-risk: {outcome.reasons.map(reasonText).join('; ')}</div>}

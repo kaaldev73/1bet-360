@@ -33,5 +33,6 @@
 .ct-settings-used { margin: 0 0 6px; color: #605e5c; }
 .ct-toolbar button { margin-right: 6px; }
 .ct-change { margin-bottom: 6px; }
+.ct-reassigned { font-style: italic; }
 .ct-piece-proposed { outline: 2px solid #107c10; outline-offset: -1px; }
 .ct-compare { margin-left: 12px; }

@@ -6,7 +6,9 @@ import type { Allocation, Change, Day, Designer, Job, PlanningSettings, Schedule
 import type { Confirmation, ScheduleAdapter } from '../index';
 import { dateOfDay, dayOfDate, isWorkingDate, windowDays } from './calendar';
 import type { PlanningWindow } from './calendar';
-import { ALLOCATION_KIND, DIVISION, JOB_STATUS, PRIORITY, PROPOSAL_DECISION, PROPOSAL_KIND, SPLIT_STEP, TABLES } from './schema';
+import {
+  ALLOCATION_KIND, DIVISION, JOB_STATUS, PRIORITY, PROPOSAL_DECISION, PROPOSAL_KIND, REASSIGN_SCOPE, SPLIT_STEP, TABLES,
+} from './schema';
 import type { JobRow, PlannedAllocationRow, PlanningSettingsRow, ReflowProposalRow, Rows, RowStore, RowWrite } from './schema';
 
 export type { PlanningWindow } from './calendar';
@@ -28,6 +30,8 @@ const STEP_OF = new Map(STEPS.map(([step, value]) => [value, step]));
 const STEP_VALUE = new Map(STEPS);
 const PRIORITY_OF = new Map<number, PlanningSettings['priority']>(
   Object.entries(PRIORITY).map(([priority, value]) => [value, priority as PlanningSettings['priority']]));
+const SCOPE_OF = new Map<number, PlanningSettings['scope']>(
+  Object.entries(REASSIGN_SCOPE).map(([scope, value]) => [value, scope as PlanningSettings['scope']]));
 
 export function dataverseAdapter(store: RowStore, window: PlanningWindow, options: DataverseOptions = {}): ScheduleAdapter {
   const { newId = () => crypto.randomUUID() } = options;
@@ -37,8 +41,8 @@ export function dataverseAdapter(store: RowStore, window: PlanningWindow, option
       return rowsToSchedule(Object.fromEntries(loaded) as Rows, window);
     },
 
-    // Writes an approved proposal in one commit: the Interruption or holiday it was built for, its new Jobs, the
-    // planned allocations that moved, and the audit record. Of each changed Job's stored pieces, only those that
+    // Writes an approved proposal in one commit: the Interruption or holiday it was built for, its new Jobs, the new
+    // Designer of each Job it reassigns, the planned allocations that moved, and the audit record. Of each changed Job's stored pieces, only those that
     // differ from the proposal are deleted, and only the proposal's new pieces are created. If a changed Job's stored
     // pieces are no longer the ones the proposal started from, someone else has changed the plan since, and nothing
     // is written.
@@ -56,6 +60,7 @@ export function dataverseAdapter(store: RowStore, window: PlanningWindow, option
           throw new Error(`The plan for "${job.title}" has changed since this proposal was built. Build it again.`);
         }
         if (c.before === null) writes.push({ table: 'obt_job', row: jobRow(job, window, skillId) });
+        else if (c.reassigned) writes.push({ table: 'obt_job', id: job.id, update: { _obt_designer_value: job.designerId } });
         const after = c.after.map(pieceOf);
         const kept = new Set<number>(); // indexes into after of pieces already stored
         for (const r of rows) {
@@ -112,6 +117,9 @@ function rowToSettings(r: PlanningSettingsRow): PlanningSettings {
       ? defaultSettings.step
       : known(STEP_OF.get(r.obt_splitstep), 'Planning settings has an unknown split granularity'),
     contiguous: r.obt_contiguous ?? defaultSettings.contiguous,
+    scope: r.obt_reassignscope === null
+      ? defaultSettings.scope
+      : known(SCOPE_OF.get(r.obt_reassignscope), 'Planning settings has an unknown reassignment scope'),
   };
 }
 
@@ -121,6 +129,7 @@ function settingsColumns(s: PlanningSettings): Omit<PlanningSettingsRow, 'obt_pl
     obt_preemptinprogress: s.preemptInProgress,
     obt_splitstep: STEP_VALUE.get(s.step)!,
     obt_contiguous: s.contiguous,
+    obt_reassignscope: REASSIGN_SCOPE[s.scope],
   };
 }
 

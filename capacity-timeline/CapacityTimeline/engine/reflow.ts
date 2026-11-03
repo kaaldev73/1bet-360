@@ -1,6 +1,6 @@
 import { capacityOf } from './capacity';
 import type {
-  Allocation, AtRiskReason, Change, Day, Job, JobChange, JobOutcome, PlanningSettings, Proposal, Schedule,
+  Allocation, AtRiskReason, Change, Day, Job, JobChange, JobOutcome, PlanningSettings, Proposal, PulledIn, Schedule,
 } from './types';
 
 const EPS = 1e-9;
@@ -62,8 +62,7 @@ function proposeLessCapacity(
   }
   const opening = `${what} leaves less time than is planned that day, so this reflow re-plans ${namesOf(current, touched)}'s `
     + 'days. Everyone else\'s own work stays where it is.';
-  const replanned: Schedule = { ...next, allocations: planTouched(next, touched, settings) };
-  return proposal('reflow', current, replanned, [opening, ...rippleNotes(current, replanned, touched)], settings);
+  return reflow(current, next, touched, opening, settings);
 }
 
 function checkDay(s: Schedule, day: Day): void {
@@ -97,21 +96,137 @@ function proposeUrgentJob(current: Schedule, job: Job, settings: PlanningSetting
     return proposal('fits', current, fitted, [note], settings);
   }
   const touched = new Set([job.designerId]);
-  const next: Schedule = { ...withJob, allocations: planTouched(withJob, touched, settings) };
   const opening = `"${job.title}" doesn't fit into free time before its deadline, so this reflow re-plans `
     + `${namesOf(current, touched)}'s days. Everyone else's own work stays where it is.`;
-  return proposal('reflow', current, next, [opening, ...rippleNotes(current, next, touched)], settings);
+  return reflow(current, withJob, touched, opening, settings);
+}
+
+// A reflow with touched-only ripple: see planTouched. If that leaves Jobs At-risk, it reassigns them one at a time while
+// that helps (see reassign), and the pull-in fallback re-plans one more Designer at a time (see pullIn).
+function reflow(current: Schedule, next: Schedule, touched: Set<string>, opening: string, settings: PlanningSettings): Proposal {
+  const { schedule, pulledIn } = reassign(next, touched, settings);
+  const inPlay = new Set([...touched, ...pulledIn.map((x) => x.designerId)]);
+  const title = (jobId: string) => `"${schedule.jobs.find((j) => j.id === jobId)!.title}"`;
+  const name = (designerId: string) => namesOf(schedule, new Set([designerId]));
+  const moved = movedJobs(next, schedule);
+  const moveNotes = [...moved].map((id) =>
+    `${title(id)} moves from ${name(designerOf(next, id))} to ${name(designerOf(schedule, id))}, into ${name(designerOf(schedule, id))}'s free time.`);
+  const pullInNotes = pulledIn.map((x) => `${name(x.designerId)}'s own work moves too, to keep ${listOf(x.forJobs.map(title))} on time.`);
+  const notes = [opening, ...moveNotes, ...pullInNotes, ...rippleNotes(current, schedule, inPlay)];
+  const p = proposal('reflow', current, schedule, notes, settings, pulledIn);
+  // A moved Job's pieces always change, since they land on someone else.
+  const changes = p.changes.map((c) =>
+    (moved.has(c.jobId) ? { ...c, reassigned: { from: designerOf(next, c.jobId), to: designerOf(schedule, c.jobId) } } : c));
+  return { ...p, changes };
+}
+
+// Reassignment, with the pull-in fallback planned for each move tried: while Jobs are At-risk, give one of them to someone else, if the scope allows it and that leaves fewer
+// Jobs At-risk, or less lateness. The best such move is made each time; ties go to the earlier Job, then the earlier
+// Designer in the team. A candidate has the Job's Skill, isn't its Reviewer, and is within scope of the Job's own
+// Designer's Division. Jobs in progress move only when Critical.
+function reassign(next: Schedule, touched: Set<string>, settings: PlanningSettings): { schedule: Schedule; pulledIn: PulledIn[] } {
+  const planned = (s: Schedule) => {
+    const { allocations, pulledIn } = pullIn(s, touched, movedJobs(next, s), settings);
+    const schedule: Schedule = { ...s, allocations };
+    return { schedule, pulledIn, score: scoreOf(schedule, pulledIn) };
+  };
+  let best = planned(next);
+  if (settings.scope === 'designer') return best;
+  for (;;) {
+    const base = best;
+    const atRisk = atRiskJobs(base.schedule);
+    for (const job of base.schedule.jobs.filter((j) => atRisk.has(j.id) && (j.status === 'accepted' || j.critical))) {
+      const home = next.designers.find((d) => d.id === designerOf(next, job.id))!.division;
+      const candidates = next.designers.filter((d) => d.id !== job.designerId && d.id !== job.reviewerId
+        && d.skills.includes(job.skill) && (settings.scope === 'any-division' || d.division === home));
+      for (const d of candidates) {
+        const jobs = base.schedule.jobs.map((j) => (j.id === job.id ? { ...j, designerId: d.id } : j));
+        const tried = planned({ ...next, jobs });
+        // Only a move that beats staying put is proposed. Fewer Designers pulled in only breaks ties between moves.
+        if (beats(tried.score, base.score) && (best === base || beats(tried.score, best.score, { countPullIns: true }))) best = tried;
+      }
+    }
+    if (best === base) return best;
+  }
+}
+
+interface Score { atRisk: number; lateness: number; pulledIn: number }
+
+function scoreOf(s: Schedule, pulledIn: PulledIn[]): Score {
+  return { atRisk: atRiskJobs(s).size, lateness: latenessOf(s), pulledIn: pulledIn.length };
+}
+
+// Fewer Jobs At-risk first, then less lateness, then, when asked, fewer Designers pulled in.
+function beats(a: Score, b: Score, { countPullIns = false } = {}): boolean {
+  if (a.atRisk !== b.atRisk) return a.atRisk < b.atRisk;
+  if (Math.abs(a.lateness - b.lateness) > EPS) return a.lateness < b.lateness;
+  return countPullIns && a.pulledIn < b.pulledIn;
+}
+
+// Working days past the deadline, summed over the Jobs: the later of production and the QC block. Work that doesn't fit
+// in the planning window counts as finishing the day after it.
+function latenessOf(s: Schedule): number {
+  return outcomesOf(s).reduce((t, o) => {
+    const job = s.jobs.find((j) => j.id === o.jobId)!;
+    const unplanned = o.reasons.some((r) => r.kind === 'production-unplanned' || r.kind === 'qc-unplanned');
+    const finish = unplanned ? s.calendar.days.length : Math.max(o.finish ?? -1, o.qcFinish ?? -1);
+    return t + Math.max(0, finish - job.deadline);
+  }, 0);
+}
+
+// Who a Job belongs to in a schedule.
+function designerOf(s: Schedule, jobId: string): string {
+  return s.jobs.find((j) => j.id === jobId)!.designerId;
+}
+
+// Jobs given to someone else than their Designer in the schedule before the reflow.
+function movedJobs(before: Schedule, after: Schedule): Set<string> {
+  return new Set(after.jobs.filter((j) => before.jobs.some((b) => b.id === j.id && b.designerId !== j.designerId)).map((j) => j.id));
+}
+
+// The pull-in fallback: while Jobs are At-risk, re-plan the days of the one more Designer that saves the most of them.
+// Only a Designer holding a piece of an At-risk Job, or its Designer or Reviewer, can save it. Stops when no one does.
+// A Designer receiving a reassigned Job is never pulled in: the Job only gets their free time, and their own work stays.
+function pullIn(
+  s: Schedule, touched: Set<string>, moved: Set<string>, settings: PlanningSettings,
+): { allocations: Allocation[]; pulledIn: PulledIn[] } {
+  const inPlay = new Set(touched);
+  const receivers = new Set(s.jobs.filter((j) => moved.has(j.id)).map((j) => j.designerId));
+  const pulledIn: PulledIn[] = [];
+  let allocations = planTouched(s, inPlay, moved, settings);
+  for (;;) {
+    const atRisk = atRiskJobs({ ...s, allocations });
+    const candidates = new Set<string>();
+    for (const job of s.jobs.filter((j) => atRisk.has(j.id))) {
+      candidates.add(job.designerId).add(job.reviewerId);
+      for (const a of allocations) if (a.jobId === job.id) candidates.add(a.designerId);
+    }
+    let best: { designerId: string; allocations: Allocation[]; atRisk: Set<string> } | null = null;
+    for (const d of s.designers.filter((x) => candidates.has(x.id) && !inPlay.has(x.id) && !receivers.has(x.id))) {
+      const tried = planTouched(s, new Set([...inPlay, d.id]), moved, settings);
+      const left = atRiskJobs({ ...s, allocations: tried });
+      if (left.size < (best?.atRisk ?? atRisk).size) best = { designerId: d.id, allocations: tried, atRisk: left };
+    }
+    if (!best) return { allocations, pulledIn };
+    inPlay.add(best.designerId);
+    pulledIn.push({ designerId: best.designerId, forJobs: [...atRisk].filter((id) => !best.atRisk.has(id)) });
+    allocations = best.allocations;
+  }
+}
+
+function atRiskJobs(s: Schedule): Set<string> {
+  return new Set(outcomesOf(s).filter((o) => o.atRisk).map((o) => o.jobId));
 }
 
 // Touched-only ripple: only the touched Designers' days are re-planned, and everyone else's allocations stay
-// where they are. A touched Designer's Jobs are planned again in full, with their QC blocks going into their
-// Reviewers' free time. The QC blocks a touched Designer does for other Jobs are placed again, after those Jobs'
+// where they are. A touched Designer's Jobs, and Jobs moved to someone else, are planned again in full, into their
+// Designers' and Reviewers' free time. The QC blocks a touched Designer does for other Jobs are placed again, after those Jobs'
 // production, which stays put. Everything is placed in priority order. Jobs in progress stay put too, unless urgent
 // work may pre-empt them, or their days no longer hold them.
-function planTouched(s: Schedule, touched: Set<string>, settings: PlanningSettings): Allocation[] {
+function planTouched(s: Schedule, touched: Set<string>, moved: Set<string>, settings: PlanningSettings): Allocation[] {
   const { fixed, released } = pinned(s, settings);
-  const active = activeJobs(s).filter((j) => !fixed.has(j.id));
-  const replanned = new Set(active.filter((j) => touched.has(j.designerId)).map((j) => j.id));
+  const active = activeJobs(s).filter((j) => !fixed.has(j.id) || moved.has(j.id));
+  const replanned = new Set(active.filter((j) => touched.has(j.designerId) || moved.has(j.id)).map((j) => j.id));
   const qcMoved = new Set(active.filter((j) => !replanned.has(j.id) && touched.has(j.reviewerId)).map((j) => j.id));
   const kept = s.allocations.filter((a) => !replanned.has(a.jobId) && !(qcMoved.has(a.jobId) && a.kind === 'qc'));
   const used = ledgerOf(kept);
@@ -162,7 +277,7 @@ function rippleNotes(current: Schedule, next: Schedule, touched: Set<string>): s
     notes.push(`${name}'s own work doesn't move. The QC ${which} for ${listOf(jobIds.map((id) => `"${title(id)}"`))} `
       + `go${jobIds.length === 1 ? 'es' : ''} into ${name}'s free time.`);
   }
-  const wasAtRisk = new Set(outcomesOf(current).filter((o) => o.atRisk).map((o) => o.jobId));
+  const wasAtRisk = atRiskJobs(current);
   const known = new Set(current.jobs.map((j) => j.id));
   for (const o of outcomesOf(next).filter((x) => x.atRisk)) {
     if (!known.has(o.jobId)) notes.push(`"${title(o.jobId)}" is still At-risk after the reflow.`);
@@ -180,8 +295,10 @@ function listOf(items: string[]): string {
   return items.length <= 1 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
 }
 
-function proposal(kind: Proposal['kind'], current: Schedule, next: Schedule, notes: string[], settings: PlanningSettings): Proposal {
-  return { kind, settings, schedule: next, outcomes: outcomesOf(next), changes: changesBetween(current, next), notes };
+function proposal(
+  kind: Proposal['kind'], current: Schedule, next: Schedule, notes: string[], settings: PlanningSettings, pulledIn: PulledIn[] = [],
+): Proposal {
+  return { kind, settings, schedule: next, outcomes: outcomesOf(next), changes: changesBetween(current, next), pulledIn, notes };
 }
 
 // Every active Job whose pieces differ between the two plans, in the order the next schedule lists them.

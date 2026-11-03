@@ -29,6 +29,7 @@ export interface Job {
   deadline: Day; // production and the QC block must be done by the end of this day
   status: JobStatus;
   urgent?: boolean; // added by the Lead as urgent work
+  critical?: boolean; // the Lead marked it Critical, so it may be reassigned even in progress
 }
 
 export interface Allocation {
@@ -54,9 +55,12 @@ export interface PlanningSettings {
   preemptInProgress: boolean; // whether a reflow may move a Job that is in progress
   step: 0.5 | 1 | 0; // split granularity: half hours, whole hours, or any amount
   contiguous: boolean; // a split Job must be worked on every working day from start to finish, or may skip days
+  scope: 'division' | 'designer' | 'any-division'; // who a reflow may reassign a Job to: same Division, no one, or any Division
 }
 
-export const defaultSettings: PlanningSettings = { priority: 'deadline', preemptInProgress: false, step: 0.5, contiguous: false };
+export const defaultSettings: PlanningSettings = {
+  priority: 'deadline', preemptInProgress: false, step: 0.5, contiguous: false, scope: 'division',
+};
 
 export type Change =
   | { type: 'replan' } // plan every active Job from scratch
@@ -85,6 +89,13 @@ export interface JobChange {
   jobId: string;
   before: Allocation[] | null; // null for a Job the change adds
   after: Allocation[];
+  reassigned?: { from: string; to: string }; // Designers, when the proposal gives the Job to someone else
+}
+
+// A Designer the change didn't land on, whose days a reflow re-planned to keep these Jobs from being At-risk.
+export interface PulledIn {
+  designerId: string;
+  forJobs: string[];
 }
 
 export interface Proposal {
@@ -93,5 +104,6 @@ export interface Proposal {
   schedule: Schedule; // becomes the current schedule when the Lead approves
   outcomes: JobOutcome[];
   changes: JobChange[];
+  pulledIn: PulledIn[]; // in the order they were pulled in
   notes: string[]; // plain-English explanations for the Lead
 }
