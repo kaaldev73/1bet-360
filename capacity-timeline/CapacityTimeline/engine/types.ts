@@ -60,7 +60,9 @@ export const defaultSettings: PlanningSettings = { priority: 'deadline', preempt
 
 export type Change =
   | { type: 'replan' } // plan every active Job from scratch
-  | { type: 'urgent-job'; job: Job }; // a new Job the Lead adds as urgent
+  | { type: 'urgent-job'; job: Job } // a new Job the Lead adds as urgent
+  | { type: 'interruption'; designerId: string; day: Day; hours: number } // time a Designer lost on a day
+  | { type: 'holiday'; office: string; day: Day }; // a regional public holiday for every Designer in an office
 
 export type AtRiskReason =
   | { kind: 'production-late' } // production finishes after the deadline

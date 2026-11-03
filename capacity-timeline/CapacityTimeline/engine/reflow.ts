@@ -15,7 +15,69 @@ export function proposeReflow(current: Schedule, change: Change, settings: Plann
       return proposal('reflow', current, { ...current, allocations: planAll(current, settings) }, [], settings);
     case 'urgent-job':
       return proposeUrgentJob(current, change.job, settings);
+    case 'interruption':
+      return proposeInterruption(current, change.designerId, change.day, change.hours, settings);
+    case 'holiday':
+      return proposeHoliday(current, change.office, change.day, settings);
   }
+}
+
+// An Interruption takes hours off one Designer's day.
+function proposeInterruption(current: Schedule, designerId: string, day: Day, hours: number, settings: PlanningSettings): Proposal {
+  if (!current.designers.some((d) => d.id === designerId)) throw new Error(`Unknown Designer "${designerId}"`);
+  checkDay(current, day);
+  if (!(hours > 0)) throw new Error('An Interruption needs a positive number of hours');
+  const name = namesOf(current, new Set([designerId]));
+  const byDay = current.interruptions[designerId] ?? {};
+  const next: Schedule = {
+    ...current,
+    interruptions: { ...current.interruptions, [designerId]: { ...byDay, [day]: (byDay[day] ?? 0) + hours } },
+  };
+  const what = `${name}'s ${hours}h Interruption on ${current.calendar.days[day]}`;
+  return proposeLessCapacity(current, next, new Set([designerId]), what, settings);
+}
+
+// A regional public holiday closes the day for every Designer in the office, so it touches them all.
+function proposeHoliday(current: Schedule, office: string, day: Day, settings: PlanningSettings): Proposal {
+  checkDay(current, day);
+  const days = current.calendar.holidays[office] ?? [];
+  const date = current.calendar.days[day];
+  if (days.includes(day)) throw new Error(`${date} is already a public holiday for the ${office} office`);
+  const next: Schedule = {
+    ...current,
+    calendar: { ...current.calendar, holidays: { ...current.calendar.holidays, [office]: [...days, day] } },
+  };
+  const touched = new Set(current.designers.filter((d) => d.office === office).map((d) => d.id));
+  return proposeLessCapacity(current, next, touched, `A public holiday for the ${office} office on ${date}`, settings);
+}
+
+// Less capacity fits when every touched Designer's days still hold what is planned on them: nothing moves.
+// Otherwise it's a reflow that re-plans the touched Designers.
+function proposeLessCapacity(
+  current: Schedule, next: Schedule, touched: Set<string>, what: string, settings: PlanningSettings,
+): Proposal {
+  const over = overbooked(next, next.allocations).filter((k) => touched.has(k.designerId));
+  if (!over.length) {
+    return proposal('fits', current, next, [`${what} leaves room for everything already planned that day.`], settings);
+  }
+  const opening = `${what} leaves less time than is planned that day, so this reflow re-plans ${namesOf(current, touched)}'s `
+    + 'days. Everyone else\'s own work stays where it is.';
+  const replanned: Schedule = { ...next, allocations: planTouched(next, touched, settings) };
+  return proposal('reflow', current, replanned, [opening, ...rippleNotes(current, replanned, touched)], settings);
+}
+
+function checkDay(s: Schedule, day: Day): void {
+  if (!Number.isInteger(day) || day < 0 || day >= s.calendar.days.length) throw new Error(`Day ${day} is outside the planning window`);
+}
+
+// Designer-days planned beyond their capacity.
+function overbooked(s: Schedule, allocations: Allocation[]): { designerId: string; day: Day }[] {
+  const over: { designerId: string; day: Day }[] = [];
+  for (const [k, hours] of ledgerOf(allocations)) {
+    const [designerId, day] = k.split('|');
+    if (hours > capacityOf(s, designerId, Number(day)) + EPS) over.push({ designerId, day: Number(day) });
+  }
+  return over;
 }
 
 // Fit first: the urgent Job and its QC block go into free time, around everything already planned. Since nothing
@@ -45,16 +107,16 @@ function proposeUrgentJob(current: Schedule, job: Job, settings: PlanningSetting
 // where they are. A touched Designer's Jobs are planned again in full, with their QC blocks going into their
 // Reviewers' free time. The QC blocks a touched Designer does for other Jobs are placed again, after those Jobs'
 // production, which stays put. Everything is placed in priority order. Jobs in progress stay put too, unless urgent
-// work may pre-empt them.
+// work may pre-empt them, or their days no longer hold them.
 function planTouched(s: Schedule, touched: Set<string>, settings: PlanningSettings): Allocation[] {
-  const fixed = pinned(s, settings);
+  const { fixed, released } = pinned(s, settings);
   const active = activeJobs(s).filter((j) => !fixed.has(j.id));
   const replanned = new Set(active.filter((j) => touched.has(j.designerId)).map((j) => j.id));
   const qcMoved = new Set(active.filter((j) => !replanned.has(j.id) && touched.has(j.reviewerId)).map((j) => j.id));
   const kept = s.allocations.filter((a) => !replanned.has(a.jobId) && !(qcMoved.has(a.jobId) && a.kind === 'qc'));
   const used = ledgerOf(kept);
   const moving = active.filter((j) => replanned.has(j.id) || qcMoved.has(j.id));
-  const placed = inPriorityOrder(s, moving, settings).flatMap((job) =>
+  const placed = inProgressFirst(s, moving, released, settings).flatMap((job) =>
     replanned.has(job.id)
       ? place(s, used, job, settings)
       : placeQc(s, used, job, kept.filter((a) => a.jobId === job.id && a.kind === 'production'), settings));
@@ -62,11 +124,24 @@ function planTouched(s: Schedule, touched: Set<string>, settings: PlanningSettin
 }
 
 // Jobs in progress whose production is all planned keep their pieces, unless urgent work may pre-empt them.
-// One only partly planned is planned again, so the rest of it finds a place.
-function pinned(s: Schedule, settings: PlanningSettings): Set<string> {
-  if (settings.preemptInProgress) return new Set();
+// One only partly planned is planned again, so the rest of it finds a place. So is one with a piece on a day that
+// no longer holds the pieces kept there, such as after an Interruption or a holiday: it is released.
+function pinned(s: Schedule, settings: PlanningSettings): { fixed: Set<string>; released: Set<string> } {
+  if (settings.preemptInProgress) return { fixed: new Set(), released: new Set() };
   const planned = (job: Job) => total(s.allocations.filter((a) => a.jobId === job.id && a.kind === 'production'));
-  return new Set(activeJobs(s).filter((j) => j.status === 'wip' && planned(j) >= j.remainingHours - EPS).map((j) => j.id));
+  const inProgress = activeJobs(s).filter((j) => j.status === 'wip' && planned(j) >= j.remainingHours - EPS).map((j) => j.id);
+  const pieces = s.allocations.filter((a) => inProgress.includes(a.jobId));
+  const over = new Set(overbooked(s, pieces).map(({ designerId, day }) => key(designerId, day)));
+  const released = new Set(pieces.filter((a) => over.has(key(a.designerId, a.day))).map((a) => a.jobId));
+  return { fixed: new Set(inProgress.filter((id) => !released.has(id))), released };
+}
+
+// Released Jobs in progress go first, so that without pre-emption no other work jumps ahead of them.
+function inProgressFirst(s: Schedule, jobs: Job[], released: Set<string>, settings: PlanningSettings): Job[] {
+  return [
+    ...inPriorityOrder(s, jobs.filter((j) => released.has(j.id)), settings),
+    ...inPriorityOrder(s, jobs.filter((j) => !released.has(j.id)), settings),
+  ];
 }
 
 // Plain-English notes on a reflow's side effects: QC blocks landing in a frozen Reviewer's free time, and Jobs
@@ -162,12 +237,12 @@ type Used = Map<string, number>; // "designer|day" -> hours planned
 const key = (designerId: string, day: Day) => designerId + '|' + day;
 
 // Each Job in turn, in priority order. A QC block takes its Job's priority. Jobs in progress keep any pieces
-// already planned, unless urgent work may pre-empt them.
+// already planned, unless urgent work may pre-empt them or their days no longer hold them.
 function planAll(s: Schedule, settings: PlanningSettings): Allocation[] {
-  const fixed = pinned(s, settings);
+  const { fixed, released } = pinned(s, settings);
   const kept = s.allocations.filter((a) => fixed.has(a.jobId));
   const used = ledgerOf(kept);
-  const jobs = inPriorityOrder(s, activeJobs(s).filter((j) => !fixed.has(j.id)), settings);
+  const jobs = inProgressFirst(s, activeJobs(s).filter((j) => !fixed.has(j.id)), released, settings);
   return [...kept, ...jobs.flatMap((job) => place(s, used, job, settings))];
 }
 

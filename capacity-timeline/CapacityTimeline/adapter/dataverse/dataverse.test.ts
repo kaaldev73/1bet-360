@@ -395,6 +395,74 @@ describe('Dataverse adapter', () => {
       ]);
     });
 
+    it('saves an Interruption that fits: the Interruption and the audit record, in one commit', async () => {
+      const { store, adapter } = seeded();
+      // Ben has room on Tue 10 Nov.
+      const change: Change = { type: 'interruption', designerId: 'ben', day: 6, hours: 2 };
+      const proposal = proposeReflow(await adapter.load(), change, defaultSettings);
+      expect(proposal.kind).toBe('fits');
+
+      await adapter.confirm({ change, proposal });
+
+      expect(store.commits).toHaveLength(1);
+      expect(creates(store.commits[0])).toEqual([
+        {
+          table: 'obt_interruption',
+          row: { obt_interruptionid: 'new-1', _obt_designer_value: 'ben', obt_date: '2026-11-10', obt_hours: 2 },
+        },
+        expect.objectContaining({ table: 'obt_reflowproposal' }),
+      ]);
+      expect(creates(store.commits[0])[1].row).toMatchObject({
+        obt_name: 'Interruption: Ben, 2h on 2026-11-10', obt_kind: PROPOSAL_KIND.fits, obt_changeddesigners: '[]',
+      });
+      expect(await adapter.load()).toEqual(proposal.schedule);
+    });
+
+    it('approves the reflow for an Interruption: the Interruption and the moved pieces, in one commit', async () => {
+      const { store, adapter } = seeded();
+      // The engine's walkthrough "interruption": Ben loses 1.5h of his full Monday.
+      const change: Change = { type: 'interruption', designerId: 'ben', day: 0, hours: 1.5 };
+      const proposal = proposeReflow(await adapter.load(), change, defaultSettings);
+      expect(proposal.kind).toBe('reflow');
+
+      await adapter.confirm({ change, proposal });
+
+      expect(store.commits).toHaveLength(1);
+      expect(creates(store.commits[0]).filter((w) => w.table === 'obt_interruption')).toHaveLength(1);
+      expect(creates(store.commits[0]).find((w) => w.table === 'obt_reflowproposal')!.row).toMatchObject({
+        obt_kind: PROPOSAL_KIND.reflow, obt_changeddesigners: JSON.stringify(['ben']),
+      });
+      expect(byPiece(await adapter.load())).toEqual(byPiece(proposal.schedule));
+    });
+
+    it('approves the reflow for a regional public holiday: the holiday and the moved pieces, in one commit', async () => {
+      const { store, adapter } = seeded();
+      const change: Change = { type: 'holiday', office: 'North', day: 0 };
+      const proposal = proposeReflow(await adapter.load(), change, defaultSettings);
+
+      await adapter.confirm({ change, proposal });
+
+      expect(store.commits).toHaveLength(1);
+      expect(creates(store.commits[0])[0]).toEqual({
+        table: 'obt_publicholiday',
+        row: { obt_publicholidayid: 'new-1', obt_name: 'North public holiday', obt_office: 'North', obt_date: '2026-11-02' },
+      });
+      expect(creates(store.commits[0]).find((w) => w.table === 'obt_reflowproposal')!.row).toMatchObject({
+        obt_name: 'Public holiday: North office on 2026-11-02',
+      });
+      expect(byPiece(await adapter.load())).toEqual(byPiece(proposal.schedule));
+    });
+
+    it('records a rejected Interruption without saving the Interruption', async () => {
+      const { store, adapter } = seeded();
+      const change: Change = { type: 'interruption', designerId: 'ben', day: 0, hours: 1.5 };
+      const proposal = proposeReflow(await adapter.load(), change, defaultSettings);
+
+      await adapter.reject({ change, proposal });
+
+      expect(store.commits[0].map((w) => w.table)).toEqual(['obt_reflowproposal']);
+    });
+
     it('records a rejection, and changes nothing in the plan', async () => {
       const { store, adapter } = seeded();
       const change = keynote();

@@ -218,6 +218,138 @@ describe('an urgent Job', () => {
   });
 });
 
+describe('an Interruption', () => {
+  // Asha has J1 on Monday morning, with 3h free that afternoon.
+  const current = () => replan(schedule([designer('asha'), designer('ben')], [job('J1', 'asha', 4, 4)])).schedule;
+  const interrupt = (s: Schedule, hours: number, day = 0, settings = defaultSettings): Proposal =>
+    proposeReflow(s, { type: 'interruption', designerId: 'asha', day, hours }, settings);
+
+  it('fits when the day still has room for what is planned on it, and nothing moves', () => {
+    const before = current();
+
+    const p = interrupt(before, 2);
+
+    expect(p.kind).toBe('fits');
+    expect(p.schedule.allocations).toEqual(before.allocations);
+    expect(p.schedule.interruptions).toEqual({ asha: { 0: 2 } });
+    expect(p.changes).toEqual([]);
+    expect(p.notes).toEqual(['asha\'s 2h Interruption on 2026-11-02 leaves room for everything already planned that day.']);
+  });
+
+  it('needs a reflow when the day no longer holds its work: only that Designer\'s days are re-planned', () => {
+    // Asha's J1 fills Monday, and she reviews Ben's B1, which he finishes on Monday. Ben's own work must not move.
+    const before = replan(schedule(
+      [designer('asha'), designer('ben')],
+      [job('J1', 'asha', 7, 2), job('B1', 'ben', 7, 4, { reviewerId: 'asha' })],
+    )).schedule;
+    expect(plan({ schedule: before } as Proposal)).toEqual([
+      'asha d0 J1 7h', 'reviewer d0 J1 QC 1.5h', 'ben d0 B1 7h', 'asha d1 B1 QC 1.5h',
+    ]);
+
+    const p = interrupt(before, 3);
+
+    expect(p.kind).toBe('reflow');
+    expect(plan(p)).toEqual([
+      'ben d0 B1 7h',
+      'asha d0 J1 4h', 'asha d1 J1 3h', 'reviewer d1 J1 QC 1.5h',
+      'asha d1 B1 QC 1.5h',
+    ]);
+    expect(p.changes.map((c) => c.jobId)).toEqual(['J1']);
+    expect(p.schedule.interruptions).toEqual({ asha: { 0: 3 } });
+    expect(p.outcomes.filter((o) => o.atRisk)).toEqual([]);
+    expect(p.notes[0]).toBe('asha\'s 3h Interruption on 2026-11-02 leaves less time than is planned that day, so this '
+      + 'reflow re-plans asha\'s days. Everyone else\'s own work stays where it is.');
+  });
+
+  it('moves the part of a Job in progress that no longer fits, even without pre-emption', () => {
+    // W1 is in progress and fills Monday. A 3h Interruption leaves room for 4h of it.
+    const before = schedule([designer('asha')], [job('W1', 'asha', 10, 7, { remainingHours: 7, status: 'wip' }), job('J2', 'asha', 4, 4)], {
+      allocations: [
+        { jobId: 'W1', designerId: 'asha', day: 0, hours: 7, kind: 'production' },
+        { jobId: 'W1', designerId: 'reviewer', day: 0, hours: 1.5, kind: 'qc' },
+        { jobId: 'J2', designerId: 'asha', day: 1, hours: 4, kind: 'production' },
+        { jobId: 'J2', designerId: 'reviewer', day: 1, hours: 1, kind: 'qc' },
+      ],
+    });
+
+    const p = interrupt(before, 3);
+
+    expect(p.kind).toBe('reflow');
+    expect(plan(p).filter((line) => line.startsWith('asha'))).toEqual(['asha d0 W1 4h', 'asha d1 W1 3h', 'asha d1 J2 4h']);
+    expect(p.outcomes.filter((o) => o.atRisk)).toEqual([]);
+  });
+
+  it('keeps a Job in progress where it is when its own day still has room for it', () => {
+    // W1 is in progress on Monday, alongside J2, which isn't. The Interruption only squeezes J2 out of Monday.
+    const before = schedule([designer('asha')], [job('W1', 'asha', 8, 4, { remainingHours: 4, status: 'wip' }), job('J2', 'asha', 3, 0)], {
+      allocations: [
+        { jobId: 'J2', designerId: 'asha', day: 0, hours: 3, kind: 'production' },
+        { jobId: 'J2', designerId: 'reviewer', day: 0, hours: 0.5, kind: 'qc' },
+        { jobId: 'W1', designerId: 'asha', day: 0, hours: 4, kind: 'production' },
+        { jobId: 'W1', designerId: 'reviewer', day: 0, hours: 1.5, kind: 'qc' },
+      ],
+    });
+
+    const p = interrupt(before, 2);
+
+    expect(plan(p).filter((line) => line.startsWith('asha'))).toEqual(['asha d0 W1 4h', 'asha d0 J2 1h', 'asha d1 J2 2h']);
+    expect(p.outcomes.filter((o) => o.atRisk).map((o) => [o.jobId, o.reasons])).toEqual([['J2', [{ kind: 'production-late' }, { kind: 'qc-late' }]]]);
+    expect(p.notes).toContain('"J2" was on time, and is At-risk after the reflow.');
+  });
+
+  it('is refused for a Designer or day the schedule doesn\'t have, or hours that aren\'t positive', () => {
+    expect(() => proposeReflow(current(), { type: 'interruption', designerId: 'zed', day: 0, hours: 1 }, defaultSettings))
+      .toThrow('Unknown Designer "zed"');
+    expect(() => interrupt(current(), 1, 5)).toThrow('Day 5 is outside the planning window');
+    expect(() => interrupt(current(), 0)).toThrow('An Interruption needs a positive number of hours');
+  });
+});
+
+describe('a regional public holiday', () => {
+  const holiday = (s: Schedule, office: string, day: number): Proposal =>
+    proposeReflow(s, { type: 'holiday', office, day }, defaultSettings);
+
+  it('fits when nothing is planned that day for anyone in the office', () => {
+    const before = replan(schedule([designer('asha'), designer('ben', { office: 'South' })], [job('J1', 'asha', 4, 4)])).schedule;
+
+    const p = holiday(before, 'North', 1);
+
+    expect(p.kind).toBe('fits');
+    expect(p.schedule.allocations).toEqual(before.allocations);
+    expect(p.schedule.calendar.holidays).toEqual({ North: [1] });
+    expect(p.notes).toEqual(['A public holiday for the North office on 2026-11-03 leaves room for everything already planned that day.']);
+  });
+
+  it('re-plans every Designer in that office, and no one outside it', () => {
+    // Asha and Ben are in North, Chitra in South. Each has a 7h Job on Tuesday.
+    const before = schedule(
+      [designer('asha'), designer('ben'), designer('chitra', { office: 'South' })],
+      ['asha', 'ben', 'chitra'].map((id) => job(`${id}-job`, id, 7, 4)),
+      {
+        allocations: ['asha', 'ben', 'chitra'].flatMap((id) => [
+          { jobId: `${id}-job`, designerId: id, day: 1, hours: 7, kind: 'production' as const },
+          { jobId: `${id}-job`, designerId: 'reviewer', day: 1, hours: 1.5, kind: 'qc' as const },
+        ]),
+      },
+    );
+
+    const p = holiday(before, 'North', 1);
+
+    expect(p.kind).toBe('reflow');
+    expect(plan(p).filter((line) => !line.includes('QC'))).toEqual(['chitra d1 chitra-job 7h', 'asha d0 asha-job 7h', 'ben d0 ben-job 7h']);
+    expect(p.changes.map((c) => c.jobId)).toEqual(['asha-job', 'ben-job']);
+    expect(p.notes[0]).toBe('A public holiday for the North office on 2026-11-03 leaves less time than is planned that day, '
+      + 'so this reflow re-plans asha and ben\'s days. Everyone else\'s own work stays where it is.');
+  });
+
+  it('is refused for a day outside the window, or a day that is already a holiday for the office', () => {
+    const before = schedule([designer('asha')], [], { calendar: { days: schedule([], []).calendar.days, holidays: { North: [2] } } });
+
+    expect(() => holiday(before, 'North', 9)).toThrow('Day 9 is outside the planning window');
+    expect(() => holiday(before, 'North', 2)).toThrow('2026-11-04 is already a public holiday for the North office');
+  });
+});
+
 describe('planning settings', () => {
   const urgent = (s: Schedule, u: Job, settings: PlanningSettings): Proposal =>
     proposeReflow(s, { type: 'urgent-job', job: u }, settings);

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { sampleTeam } from '../fixtures/sample-team';
 import { defaultSettings, proposeReflow, qcBlockHours } from './index';
-import type { Job, PlanningSettings, Proposal, Schedule } from './index';
+import type { Change, Job, PlanningSettings, Proposal, Schedule } from './index';
 
 const replan = (s: Schedule, settings: PlanningSettings = defaultSettings): Proposal =>
   proposeReflow(s, { type: 'replan' }, settings);
@@ -61,6 +61,13 @@ describe('the sample team, planned from scratch', () => {
     ]);
   });
 });
+
+// Three groups of settings the invariants run under.
+const settingsCases: [string, PlanningSettings][] = [
+  ['default settings', defaultSettings],
+  ['keep-order, pre-emption, whole hours, contiguous', { priority: 'keep-order', preemptInProgress: true, step: 1, contiguous: true }],
+  ['deadline, any amount, contiguous', { ...defaultSettings, step: 0, contiguous: true }],
+];
 
 const urgentJob = (id: string, title: string, designerId: string, reviewerId: string, skill: string, hours: number, deadline: number): Job => ({
   id, title, designerId, reviewerId, skill, estimatedHours: hours, remainingHours: hours, deadline, status: 'accepted',
@@ -132,12 +139,6 @@ describe('an urgent Job on the sample team', () => {
         + '"Sustainability report" go into Chitra\'s free time.',
     ]);
   });
-
-  const settingsCases: [string, PlanningSettings][] = [
-    ['default settings', defaultSettings],
-    ['keep-order, pre-emption, whole hours, contiguous', { priority: 'keep-order', preemptInProgress: true, step: 1, contiguous: true }],
-    ['deadline, any amount, contiguous', { ...defaultSettings, step: 0, contiguous: true }],
-  ];
 
   it.each(settingsCases)('keeps the existing plan when it fits, and freezes everyone but its Designer when it doesn\'t (%s)', (_, settings) => {
     const current = replan(sampleTeam(), settings).schedule;
@@ -239,7 +240,8 @@ describe('planning settings on the sample team', () => {
   });
 
   it('Q2: after Ben\'s 1.5h Interruption, whole-hour splits leave half an hour of his day unused', () => {
-    // Ticket 08 makes the Interruption a change of its own. Here the team is planned with it already logged.
+    // The team is planned from scratch with the Interruption already logged. Logging it as a change is walkthrough
+    // "interruption", below.
     const team = { ...sampleTeam(), interruptions: { ben: { 0: 1.5 } } };
     const ben = (step: PlanningSettings['step']) => planOf(replan(team, { ...defaultSettings, step }), 'ben');
 
@@ -269,6 +271,126 @@ describe('planning settings on the sample team', () => {
     expect(pieces(loose)).toEqual(['d1 U2 5h', 'd2 U2 1h', 'd6 U2 1h']);
     expect(pieces(together)).toEqual(['d6 U2 6h', 'd7 U2 1h']);
     expect(together.settings.contiguous).toBe(true);
+  });
+});
+
+// The prototype's walkthrough "interruption", and a regional public holiday, on the team as planned before anything
+// changes. Both take capacity away, so only the Designers who lose it are re-planned.
+describe('less capacity on the sample team', () => {
+  const current = () => replan(sampleTeam()).schedule;
+  const benInterrupted = (settings: PlanningSettings = defaultSettings) =>
+    proposeReflow(current(), { type: 'interruption', designerId: 'ben', day: 0, hours: 1.5 }, settings);
+
+  it('re-plans only Ben when a 1.5h Interruption leaves his full Monday 5.5h (walkthrough "interruption")', () => {
+    const p = benInterrupted();
+
+    expect(p.kind).toBe('reflow');
+    // The prototype's numbers. His in-progress teaser keeps its place at the front, but its Monday shrinks to 5.5h.
+    // Everything after it moves back, and his review of Asha's brochure splits across Wednesday and Thursday.
+    expect(planOf(p, 'ben')).toEqual([
+      'd0 J4 5.5h',
+      'd1 J4 3.5h', 'd1 J5 3.5h',
+      'd2 J12 QC 3h', 'd2 J5 2.5h', 'd2 J8 QC 1h', 'd2 J2 QC 0.5h',
+      'd3 J2 QC 1.5h', 'd3 J6 5.5h',
+      'd4 J6 4.5h', 'd4 J18 2.5h',
+      'd5 J18 7h',
+      'd6 J18 2.5h',
+    ]);
+    expect(p.changes.map((c) => c.jobId)).toEqual(['J2', 'J4', 'J5', 'J6', 'J18']);
+    // Asha's production of the brochure doesn't move; only Ben's review of it does.
+    const brochure = p.changes.find((c) => c.jobId === 'J2')!;
+    expect(brochure.after.filter((a) => a.kind === 'production')).toEqual(brochure.before!.filter((a) => a.kind === 'production'));
+    // No one else's day changes: Asha's and Elena's reviews of Ben's Jobs are placed again, on the same days.
+    for (const id of ['asha', 'chitra', 'dev', 'elena', 'farah', 'gopal', 'hana']) {
+      expect(planOf(p, id).sort(), id).toEqual(planOf({ schedule: current() } as Proposal, id).sort());
+    }
+    expect(p.outcomes.filter((o) => o.atRisk)).toEqual([]);
+    expect(p.notes[0]).toBe('Ben\'s 1.5h Interruption on 2026-11-02 leaves less time than is planned that day, so this '
+      + 'reflow re-plans Ben\'s days. Everyone else\'s own work stays where it is.');
+  });
+
+  it('Q2: with whole hours, the Interruption leaves half an hour of Ben\'s Monday unused', () => {
+    expect(planOf(benInterrupted({ ...defaultSettings, step: 1 }), 'ben').slice(0, 3)).toEqual(['d0 J4 5h', 'd1 J4 4h', 'd1 J5 3h']);
+    expect(planOf(benInterrupted({ ...defaultSettings, step: 0 }), 'ben')).toEqual(planOf(benInterrupted(), 'ben'));
+  });
+
+  it('fits when Ben is interrupted on a day with room to spare', () => {
+    // Ben has 6h free on Tue 10 Nov.
+    const p = proposeReflow(current(), { type: 'interruption', designerId: 'ben', day: 6, hours: 2 }, defaultSettings);
+
+    expect(p.kind).toBe('fits');
+    expect(p.schedule.allocations).toEqual(current().allocations);
+  });
+
+  it('makes Asha\'s Q4 investor deck At-risk when a North holiday closes Monday, and leaves the South office alone', () => {
+    const p = proposeReflow(current(), { type: 'holiday', office: 'North', day: 0 }, defaultSettings);
+
+    expect(p.kind).toBe('reflow');
+    // The investor deck, in progress and due Tuesday, loses its Monday. Tuesday also holds Asha's review of Chitra's
+    // Town hall deck, which is in progress and stays put, so the deck spills into Wednesday.
+    expect(planOf(p, 'asha').filter((line) => line.includes(' J1 '))).toEqual(['d1 J1 5.5h', 'd2 J1 0.5h']);
+    expect(atRiskOf(p)).toEqual([['J1', ['production-late', 'qc-late']]]);
+    expect(p.notes).toContain('"Q4 investor deck" was on time, and is At-risk after the reflow.');
+    expect(p.notes[0]).toBe('A public holiday for the North office on 2026-11-02 leaves less time than is planned that day, '
+      + 'so this reflow re-plans Asha, Ben, Elena and Gopal\'s days. Everyone else\'s own work stays where it is.');
+    for (const id of ['asha', 'ben', 'elena', 'gopal']) expect(planOf(p, id).filter((line) => line.startsWith('d0 ')), id).toEqual([]);
+    // South keeps its own work. Only the QC blocks it does for North's Jobs move.
+    for (const id of ['chitra', 'dev', 'farah', 'hana']) {
+      const own = (x: Proposal) => planOf(x, id).filter((line) => !line.includes('QC'));
+      expect(own(p), id).toEqual(own({ schedule: current() } as Proposal));
+    }
+  });
+});
+
+const atRiskOf = (p: Proposal) => p.outcomes.filter((o) => o.atRisk).map((o) => [o.jobId, o.reasons.map((r) => r.kind)]);
+
+describe('planning invariants: less capacity on the sample team', () => {
+  const changes: [string, Change, (s: Schedule) => string[]][] = [
+    ['an Interruption on Ben\'s full Monday', { type: 'interruption', designerId: 'ben', day: 0, hours: 1.5 }, () => ['ben']],
+    ['Asha losing most of Wednesday', { type: 'interruption', designerId: 'asha', day: 2, hours: 6 }, () => ['asha']],
+    ['Chitra losing a whole day', { type: 'interruption', designerId: 'chitra', day: 1, hours: 6 }, () => ['chitra']],
+    ['a North holiday on Monday', { type: 'holiday', office: 'North', day: 0 }, (s) => inOffice(s, 'North')],
+    ['a South holiday on Thursday', { type: 'holiday', office: 'South', day: 3 }, (s) => inOffice(s, 'South')],
+  ];
+  const inOffice = (s: Schedule, office: string) => s.designers.filter((d) => d.office === office).map((d) => d.id);
+  describe.each(settingsCases)('%s', (_label, settings) => {
+    const current = replan(sampleTeam(), settings).schedule;
+
+    it.each(changes)('%s', (_, change, touchedOf) => {
+      const p = proposeReflow(current, change, settings);
+      const touched = new Set(touchedOf(current));
+      const designerOf = new Map(current.jobs.map((j) => [j.id, j.designerId]));
+      const after = p.schedule;
+
+      expect(after.jobs).toEqual(current.jobs);
+      // A Designer the change doesn't touch keeps every piece of their own work, and the QC blocks they do for it.
+      const frozen = (s: Schedule) => s.allocations.filter((a) => !touched.has(a.designerId) && !touched.has(designerOf.get(a.jobId)!));
+      expect(frozen(after)).toEqual(frozen(current));
+      for (const a of after.allocations) {
+        const k = `${a.designerId} d${a.day}`;
+        const hours = after.allocations.filter((x) => x.designerId === a.designerId && x.day === a.day).reduce((t, x) => t + x.hours, 0);
+        expect(hours, k).toBeLessThanOrEqual(rawCapacity(after, a.designerId, a.day) + 1e-9);
+      }
+      if (settings.contiguous) expectContiguous(after, 'capacity change');
+      // Every Job has whole remaining hours, so every piece is whole steps, and QC pieces whole half hours.
+      for (const a of settings.step ? after.allocations : []) {
+        expect((a.hours / (a.kind === 'qc' ? 0.5 : settings.step)) % 1, `${a.jobId} ${a.kind} d${a.day}`).toBeCloseTo(0);
+      }
+      for (const job of after.jobs) {
+        const mine = after.allocations.filter((a) => a.jobId === job.id);
+        const finish = Math.max(...mine.filter((a) => a.kind === 'production').map((a) => a.day));
+        for (const a of mine.filter((x) => x.kind === 'qc')) expect([a.designerId, a.day >= finish], job.id).toEqual([job.reviewerId, true]);
+      }
+      if (!settings.preemptInProgress) {
+        // A Job in progress moves only when a day it was planned on can no longer hold it.
+        for (const c of p.changes.filter((x) => current.jobs.find((j) => j.id === x.jobId)!.status === 'wip')) {
+          const squeezed = c.before!.some((a) => current.allocations
+            .filter((x) => x.designerId === a.designerId && x.day === a.day)
+            .reduce((t, x) => t + x.hours, 0) > rawCapacity(after, a.designerId, a.day) + 1e-9);
+          expect(squeezed, c.jobId).toBe(true);
+        }
+      }
+    });
   });
 });
 

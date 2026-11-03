@@ -20,7 +20,7 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
   const [editingSettings, setEditingSettings] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [reloads, setReloads] = React.useState(0); // bumped to reload after a confirmation
-  const [adding, setAdding] = React.useState(false);
+  const [adding, setAdding] = React.useState<Exclude<Change['type'], 'replan'> | null>(null); // the change form open
   const [pending, setPending] = React.useState<Pending | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [showCurrent, setShowCurrent] = React.useState(false); // show the current plan instead of the proposal
@@ -48,7 +48,7 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
     try {
       setPending({ change, proposal: proposeReflow(schedule, change, using) });
       setShowCurrent(false);
-      setAdding(false);
+      setAdding(null);
       setSaveError(null);
     } catch (e) {
       setSaveError(messageOf(e));
@@ -96,7 +96,13 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
     <div className="ct-root">
       {!editingSettings && (
         <div className="ct-toolbar">
-          {!pending && !adding && <button type="button" onClick={() => setAdding(true)}>Add urgent Job</button>}
+          {!pending && !adding && (
+            <>
+              <button type="button" onClick={() => setAdding('urgent-job')}>Add urgent Job</button>
+              <button type="button" onClick={() => setAdding('interruption')}>Log an Interruption</button>
+              <button type="button" onClick={() => setAdding('holiday')}>Add a public holiday</button>
+            </>
+          )}
           <button type="button" onClick={() => setEditingSettings(true)} disabled={saving}>Planning settings</button>
         </div>
       )}
@@ -109,9 +115,13 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
           onCancel={() => setEditingSettings(false)}
         />
       )}
-      {adding && (
-        <UrgentJobForm schedule={schedule} division={division} onPropose={propose} onCancel={() => setAdding(false)} />
+      {adding === 'urgent-job' && (
+        <UrgentJobForm schedule={schedule} division={division} onPropose={propose} onCancel={() => setAdding(null)} />
       )}
+      {adding === 'interruption' && (
+        <InterruptionForm schedule={schedule} division={division} onPropose={propose} onCancel={() => setAdding(null)} />
+      )}
+      {adding === 'holiday' && <HolidayForm schedule={schedule} onPropose={propose} onCancel={() => setAdding(null)} />}
       {pending && (
         <ProposalPanel
           pending={pending}
@@ -133,7 +143,8 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
   );
 }
 
-interface UrgentJobFormProps {
+// The forms that collect a change from the Lead, for the engine to propose.
+interface ChangeFormProps {
   schedule: Schedule;
   division?: string;
   onPropose: (change: Change) => void;
@@ -142,7 +153,7 @@ interface UrgentJobFormProps {
 
 // The Job the Lead is adding. Designers and Reviewers are limited to those with the Skill, and a Reviewer
 // can't be the Job's own Designer.
-function UrgentJobForm({ schedule, division, onPropose, onCancel }: UrgentJobFormProps): React.ReactElement {
+function UrgentJobForm({ schedule, division, onPropose, onCancel }: ChangeFormProps): React.ReactElement {
   const [title, setTitle] = React.useState('');
   const [skill, setSkill] = React.useState('');
   const [designerId, setDesignerId] = React.useState('');
@@ -214,6 +225,90 @@ function UrgentJobForm({ schedule, division, onPropose, onCancel }: UrgentJobFor
       </label>
       <div className="ct-actions">
         <button type="submit" disabled={!valid}>Find where it fits</button>
+        <button type="button" onClick={onCancel}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
+// Time a Designer lost on a day, beyond the misc allowance. Nothing is saved until the Lead confirms the proposal.
+function InterruptionForm({ schedule, division, onPropose, onCancel }: ChangeFormProps): React.ReactElement {
+  const [designerId, setDesignerId] = React.useState('');
+  const [day, setDay] = React.useState('');
+  const [lost, setLost] = React.useState('');
+  const designers = schedule.designers.filter((d) => !division || d.division === division);
+  const shown = designers.length ? designers : schedule.designers;
+  const hoursLost = Number(lost);
+  const valid = shown.some((d) => d.id === designerId) && day !== '' && hoursLost > 0;
+
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (valid) onPropose({ type: 'interruption', designerId, day: Number(day), hours: hoursLost });
+  };
+
+  return (
+    <form className="ct-panel ct-form" onSubmit={submit}>
+      <h3>Log an Interruption</h3>
+      <label>
+        Designer{' '}
+        <select value={designerId} onChange={(e) => setDesignerId(e.target.value)}>
+          <option value="">Choose…</option>
+          {shown.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+        </select>
+      </label>
+      <label>
+        Day{' '}
+        <select value={day} onChange={(e) => setDay(e.target.value)}>
+          <option value="">Choose…</option>
+          {schedule.calendar.days.map((iso, d) => <option key={iso} value={d}>{dayLabel(iso)}</option>)}
+        </select>
+      </label>
+      <label>
+        Hours lost{' '}
+        <input type="number" min={0.25} step={0.25} value={lost} onChange={(e) => setLost(e.target.value)} />
+      </label>
+      <div className="ct-actions">
+        <button type="submit" disabled={!valid}>Check the plan</button>
+        <button type="button" onClick={onCancel}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
+// A regional public holiday for one office. Every Designer in that office loses the day.
+function HolidayForm({ schedule, onPropose, onCancel }: Omit<ChangeFormProps, 'division'>): React.ReactElement {
+  const [office, setOffice] = React.useState('');
+  const [day, setDay] = React.useState('');
+  const offices = [...new Set(schedule.designers.map((d) => d.office))].sort();
+  const closed = schedule.calendar.holidays[office] ?? [];
+  const valid = offices.includes(office) && day !== '' && !closed.includes(Number(day));
+
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (valid) onPropose({ type: 'holiday', office, day: Number(day) });
+  };
+
+  return (
+    <form className="ct-panel ct-form" onSubmit={submit}>
+      <h3>Add a regional public holiday</h3>
+      <label>
+        Office{' '}
+        <select value={office} onChange={(e) => setOffice(e.target.value)}>
+          <option value="">Choose…</option>
+          {offices.map((name) => <option key={name} value={name}>{name}</option>)}
+        </select>
+      </label>
+      <label>
+        Day{' '}
+        <select value={day} onChange={(e) => setDay(e.target.value)} disabled={!office}>
+          <option value="">Choose…</option>
+          {schedule.calendar.days.map((iso, d) => (
+            <option key={iso} value={d} disabled={closed.includes(d)}>{dayLabel(iso)}</option>
+          ))}
+        </select>
+      </label>
+      <div className="ct-actions">
+        <button type="submit" disabled={!valid}>Check the plan</button>
         <button type="button" onClick={onCancel}>Cancel</button>
       </div>
     </form>

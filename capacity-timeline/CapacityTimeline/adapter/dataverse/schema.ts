@@ -160,10 +160,12 @@ export const COLUMNS: { [T in Table]: (keyof Tables[T])[] } = {
 };
 
 // The tables the timeline writes to when the Lead approves or rejects a proposal or saves Planning settings, and
-// the rows it creates in them.
+// the rows it creates in them. An approved Interruption or regional public holiday is saved with its proposal.
 export interface WriteTables {
   obt_job: JobRow;
   obt_plannedallocation: PlannedAllocationRow;
+  obt_interruption: InterruptionRow;
+  obt_publicholiday: PublicHolidayRow;
   obt_reflowproposal: ReflowProposalRow;
   obt_planningsettings: PlanningSettingsRow;
 }
@@ -196,6 +198,10 @@ export const LOOKUPS: { [T in WriteTable]: Record<string, { navigation: string; 
     _obt_job_value: { navigation: 'obt_Job', entitySet: 'obt_jobs' },
     _obt_designer_value: { navigation: 'obt_Designer', entitySet: 'obt_designers' },
   },
+  obt_interruption: {
+    _obt_designer_value: { navigation: 'obt_Designer', entitySet: 'obt_designers' },
+  },
+  obt_publicholiday: {},
   obt_reflowproposal: {},
   obt_planningsettings: {},
 };
@@ -203,6 +209,8 @@ export const LOOKUPS: { [T in WriteTable]: Record<string, { navigation: string; 
 export const ENTITY_SETS: { [T in WriteTable]: string } = {
   obt_job: 'obt_jobs',
   obt_plannedallocation: 'obt_plannedallocations',
+  obt_interruption: 'obt_interruptions',
+  obt_publicholiday: 'obt_publicholidaies', // as Dataverse pluralises a name ending in y; check against the solution
   obt_reflowproposal: 'obt_reflowproposals',
   obt_planningsettings: 'obt_planningsettingses',
 };

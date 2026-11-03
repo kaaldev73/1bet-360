@@ -37,16 +37,17 @@ export function dataverseAdapter(store: RowStore, window: PlanningWindow, option
       return rowsToSchedule(Object.fromEntries(loaded) as Rows, window);
     },
 
-    // Writes an approved proposal in one commit: its new Jobs, the planned allocations that moved, and the audit
-    // record. Of each changed Job's stored pieces, only those that differ from the proposal are deleted, and only
-    // the proposal's new pieces are created. If a changed Job's stored pieces are no longer the ones the proposal
-    // started from, someone else has changed the plan since, and nothing is written.
+    // Writes an approved proposal in one commit: the Interruption or holiday it was built for, its new Jobs, the
+    // planned allocations that moved, and the audit record. Of each changed Job's stored pieces, only those that
+    // differ from the proposal are deleted, and only the proposal's new pieces are created. If a changed Job's stored
+    // pieces are no longer the ones the proposal started from, someone else has changed the plan since, and nothing
+    // is written.
     async confirm(confirmation) {
       const { proposal } = confirmation;
       const [stored, skills] = await Promise.all([store.rows('obt_plannedallocation'), store.rows('obt_skill')]);
       const skillIds = new Map(skills.map((r) => [r.obt_name, r.obt_skillid]));
       const skillId = (name: string) => known(skillIds.get(name), `There's no Skill called "${name}"`);
-      const writes: RowWrite[] = [];
+      const writes: RowWrite[] = changeRows(confirmation.change, window, newId);
       const changed = new Set<string>(); // Designers whose plans this approval changes, for the notification flow
       for (const c of proposal.changes) {
         const job = proposal.schedule.jobs.find((j) => j.id === c.jobId)!;
@@ -307,7 +308,7 @@ function proposalRow(
     `"${title(c.jobId)}": ${c.before === null ? 'new' : describe(c.before)} → ${describe(c.after)}`);
   return {
     obt_reflowproposalid: id,
-    obt_name: changeName(change).slice(0, NAME_LENGTH),
+    obt_name: changeName(change, s, window).slice(0, NAME_LENGTH),
     obt_kind: PROPOSAL_KIND[proposal.kind],
     obt_decision: PROPOSAL_DECISION[decision],
     obt_change: JSON.stringify(change),
@@ -317,12 +318,48 @@ function proposalRow(
   };
 }
 
-function changeName(change: Change): string {
+function changeName(change: Change, s: Schedule, window: PlanningWindow): string {
   switch (change.type) {
     case 'replan':
       return 'Re-plan every Job';
     case 'urgent-job':
       return `Urgent Job "${change.job.title}"`;
+    case 'interruption': {
+      const name = s.designers.find((d) => d.id === change.designerId)?.name ?? change.designerId;
+      return `Interruption: ${name}, ${change.hours}h on ${dateOfDay(window, change.day)}`;
+    }
+    case 'holiday':
+      return `Public holiday: ${change.office} office on ${dateOfDay(window, change.day)}`;
+  }
+}
+
+// The rows a change adds besides the plan itself: the Interruption or regional public holiday the Lead logged.
+// A new Job is written with the plan's changes.
+function changeRows(change: Change, window: PlanningWindow, newId: () => string): RowWrite[] {
+  switch (change.type) {
+    case 'replan':
+    case 'urgent-job':
+      return [];
+    case 'interruption':
+      return [{
+        table: 'obt_interruption',
+        row: {
+          obt_interruptionid: newId(),
+          _obt_designer_value: change.designerId,
+          obt_date: dateOfDay(window, change.day),
+          obt_hours: change.hours,
+        },
+      }];
+    case 'holiday':
+      return [{
+        table: 'obt_publicholiday',
+        row: {
+          obt_publicholidayid: newId(),
+          obt_name: `${change.office} public holiday`,
+          obt_office: change.office,
+          obt_date: dateOfDay(window, change.day),
+        },
+      }];
   }
 }
 
