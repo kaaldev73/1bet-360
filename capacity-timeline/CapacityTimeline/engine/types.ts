@@ -30,6 +30,8 @@ export interface Job {
   status: JobStatus;
   urgent?: boolean; // added by the Lead as urgent work
   critical?: boolean; // the Lead marked it Critical, so it may be reassigned even in progress
+  heldUntil?: Day; // Held during its Designer's emergency leave: nothing is planned before this day, their return
+  renegotiate?: boolean; // its deadline is flagged for renegotiation with the Stakeholder
 }
 
 export interface Allocation {
@@ -69,7 +71,20 @@ export type Change = (
   | { type: 'interruption'; designerId: string; day: Day; hours: number } // time a Designer lost on a day
   | { type: 'holiday'; office: string; day: Day } // a regional public holiday for every Designer in an office
   | { type: 'change-reviewer'; jobId: string; reviewerId: string } // the Lead gives a Job another Reviewer
+  // A Designer's emergency leave, from and to inclusive. The Lead's decisions override the suggested ones, per Job.
+  | { type: 'leave'; designerId: string; from: Day; to: Day; decisions?: Record<string, LeaveDecisionKind> }
 ) & { reviewers?: Record<string, string> }; // Job id -> its new Reviewer
+
+// What happens to a Job its Designer's emergency leave affects: Critical Jobs may go to someone else, even in
+// progress; Held Jobs wait for the Designer's return, with their deadline flagged for renegotiation.
+export type LeaveDecisionKind = 'critical' | 'held';
+
+export interface LeaveDecision {
+  jobId: string;
+  suggested: LeaveDecisionKind; // Critical when the deadline is within 2 working days of the leave starting
+  decision: LeaveDecisionKind; // the Lead's, which is the suggestion unless they overrode it
+  onTime: boolean; // whether the Job makes its deadline in the proposal; a Held Job is flagged either way
+}
 
 export type AtRiskReason =
   | { kind: 'production-late' } // production finishes after the deadline
@@ -84,6 +99,7 @@ export interface JobOutcome {
   qcFinish: Day | null; // last QC block day
   atRisk: boolean;
   reasons: AtRiskReason[];
+  held: boolean; // waiting for its Designer's return from emergency leave
   pieces: number; // production days used
 }
 
@@ -94,6 +110,7 @@ export interface JobChange {
   after: Allocation[];
   reassigned?: { from: string; to: string }; // Designers, when the proposal gives the Job to someone else
   reviewer?: { from: string; to: string }; // when the Lead changed the Job's Reviewer
+  leave?: LeaveDecisionKind; // when emergency leave makes the Job Critical, or Held
 }
 
 // A new Reviewer the proposal suggests for a Job whose QC block is late, or forced its Reviewer's own work to move.
@@ -117,6 +134,7 @@ export interface Proposal {
   outcomes: JobOutcome[];
   changes: JobChange[];
   pulledIn: PulledIn[]; // in the order they were pulled in
+  leaveDecisions: LeaveDecision[]; // emergency leave only: one per affected Job
   reviewerSuggestions: ReviewerSuggestion[]; // reflows only
   notes: string[]; // plain-English explanations for the Lead
 }

@@ -71,7 +71,7 @@ const settingsCases: [string, PlanningSettings][] = [
 ];
 
 // A reassignment goes to someone with the Job's Skill who isn't its Reviewer, within scope, and never moves a Job in
-// progress (the sample team has no Critical Jobs).
+// progress unless it's Critical, nor a Held Job.
 const expectWorkableMoves = (current: Schedule, p: Proposal, settings: PlanningSettings, label: string) => {
   const designer = (id: string) => current.designers.find((d) => d.id === id)!;
   for (const c of p.changes.filter((x) => x.reassigned)) {
@@ -80,7 +80,8 @@ const expectWorkableMoves = (current: Schedule, p: Proposal, settings: PlanningS
     expect(settings.scope, `${label} ${job.id}`).not.toBe('designer');
     expect([designer(to).skills.includes(job.skill), to === job.reviewerId], `${label} ${job.id}`).toEqual([true, false]);
     if (settings.scope === 'division') expect(designer(to).division, `${label} ${job.id}`).toBe(designer(from).division);
-    expect(current.jobs.find((j) => j.id === job.id)?.status ?? 'accepted', `${label} ${job.id}`).toBe('accepted');
+    if (!job.critical) expect(current.jobs.find((j) => j.id === job.id)?.status ?? 'accepted', `${label} ${job.id}`).toBe('accepted');
+    expect(job.heldUntil, `${label} ${job.id}`).toBeUndefined();
   }
 };
 
@@ -334,12 +335,12 @@ describe('changing the Reviewer on the sample team', () => {
     expect(others(p.schedule)).toEqual(others(before));
   });
 
-  // The walkthrough's leave change arrives with ticket 11. Until then Asha's Mon to Wed off is on the schedule, and
-  // the team is re-planned around it.
-  const onLeave = () => ({ ...current(), leave: { asha: [0, 1, 2] } });
+  // Asha's emergency leave, Mon to Wed. The walkthrough runs with any Division allowed.
+  const asha = (more: Partial<Extract<Change, { type: 'leave' }>> = {}) =>
+    proposeReflow(current(), { type: 'leave', designerId: 'asha', from: 0, to: 2, ...more }, anyDivision);
 
   it('reviewer: with Asha away, the Town hall deck waits for her review, and the proposal suggests Farah', () => {
-    const p = replan(onLeave(), anyDivision);
+    const p = asha();
 
     expect(atRiskOf(p)).toContainEqual(['J7', ['qc-late']]);
     // No one else in Global has the presentation Skill, so the suggestion comes from another Division.
@@ -347,15 +348,18 @@ describe('changing the Reviewer on the sample team', () => {
   });
 
   it('reviewer: accepting Farah rebuilds the proposal with her as the Town hall deck\'s Reviewer, and it is on time', () => {
-    const p = proposeReflow(onLeave(), { type: 'replan', reviewers: { J7: 'farah' } }, anyDivision);
+    const p = asha({ reviewers: { J7: 'farah' } });
 
-    expect(atRiskOf(p).map(([id]) => id)).not.toContain('J7');
     expect(p.changes.find((c) => c.jobId === 'J7')!.reviewer).toEqual({ from: 'asha', to: 'farah' });
-    expect(p.reviewerSuggestions.map((x) => x.jobId)).not.toContain('J7');
+    expect(planOf(p, 'farah').filter((line) => line.includes('J7'))).toEqual(['d1 J7 QC 1.5h']);
+    expect(p.reviewerSuggestions.map((x) => x.jobId)).toEqual(['J5']);
+    // The prototype, re-planning everyone, left only the Held brochure At-risk. With touched-only ripple, the investor
+    // deck stays with Asha too: no one's free time would get it done sooner.
+    expect(atRiskOf(p)).toEqual([['J1', ['production-late', 'qc-late']], ['J2', ['production-late', 'qc-late']]]);
   });
 
   it('reviewer: on the plan around Asha\'s leave, giving Farah the review on its own moves only its QC block', () => {
-    const planned = replan(onLeave(), anyDivision).schedule;
+    const planned = asha().schedule;
 
     const p = proposeReflow(planned, { type: 'change-reviewer', jobId: 'J7', reviewerId: 'farah' }, anyDivision);
 
@@ -363,6 +367,93 @@ describe('changing the Reviewer on the sample team', () => {
     expect(p.changes.map((c) => [c.jobId, c.reviewer])).toEqual([['J7', { from: 'asha', to: 'farah' }]]);
     expect(planOf(p, 'farah').filter((line) => line.includes('J7'))).toEqual(['d1 J7 QC 1.5h']);
     expect(atRiskOf(p).map(([id]) => id)).not.toContain('J7');
+  });
+});
+
+// The prototype's walkthrough "leave", re-run with touched-only ripple: Asha is on emergency leave Mon to Wed.
+describe('emergency leave on the sample team', () => {
+  const current = () => replan(sampleTeam()).schedule;
+  const asha = (settings: PlanningSettings = defaultSettings, more: Partial<Extract<Change, { type: 'leave' }>> = {}) =>
+    proposeReflow(current(), { type: 'leave', designerId: 'asha', from: 0, to: 2, ...more }, settings);
+  const anyDivision: PlanningSettings = { ...defaultSettings, scope: 'any-division' };
+  const moves = (p: Proposal) => p.changes.filter((c) => c.reassigned).map((c) => [c.jobId, c.reassigned]);
+
+  it('affects the investor deck, the brochure and the annual report: the deck due Tuesday is Critical, the others Held', () => {
+    const p = asha();
+
+    // The Sustainability report is Asha's too, but planned after her return and due later.
+    expect(p.leaveDecisions).toEqual([
+      { jobId: 'J1', suggested: 'critical', decision: 'critical', onTime: false },
+      { jobId: 'J2', suggested: 'held', decision: 'held', onTime: false },
+      { jobId: 'J3', suggested: 'held', decision: 'held', onTime: true },
+    ]);
+    expect(p.changes.filter((c) => c.leave).map((c) => [c.jobId, c.leave])).toEqual([['J1', 'critical'], ['J2', 'held'], ['J3', 'held']]);
+  });
+
+  it('within Global, no one can take the Q4 investor deck, and the proposal says changing its Reviewer would free Chitra', () => {
+    const p = asha();
+
+    // Ben lacks the presentation Skill, and Chitra is its Reviewer.
+    expect(moves(p)).toEqual([]);
+    expect(p.notes).toContain('Critical Job "Q4 investor deck" stays with Asha: no one else within the reassignment scope can '
+      + 'take it and finish it sooner. Chitra has the "presentation" Skill but is its Reviewer: giving "Q4 investor deck" '
+      + 'another Reviewer would free Chitra to take it.');
+  });
+
+  it('holds the brochure and the annual report until Thursday, and says the annual report would still make its deadline', () => {
+    const p = asha();
+
+    for (const id of ['J2', 'J3']) {
+      expect(p.schedule.allocations.filter((a) => a.jobId === id && a.kind === 'production' && a.day < 3), id).toEqual([]);
+      expect(p.schedule.jobs.find((j) => j.id === id), id).toMatchObject({ heldUntil: 3, renegotiate: true });
+    }
+    expect(p.notes.slice(1, 3)).toEqual([
+      '"Brand refresh brochure" is Held until 2026-11-05. Its deadline is flagged for renegotiation with the Stakeholder.',
+      '"Annual report spreads" is Held until 2026-11-05 and would still make its deadline. '
+        + 'It is flagged for deadline renegotiation with the Stakeholder all the same.',
+    ]);
+  });
+
+  it('shows the Town hall deck and the social posts as needing another Reviewer while Asha is away', () => {
+    const p = asha();
+
+    expect(p.notes).toContain('Asha was due to do the QC blocks for "Town hall deck" and "Social post set (x6)" while away. '
+      + 'They need another Reviewer, or wait for Asha\'s return.');
+    expect(p.reviewerSuggestions).toEqual([
+      { jobId: 'J5', from: 'asha', to: 'gopal', qcFinish: 2 },
+      { jobId: 'J7', from: 'asha', to: 'farah', qcFinish: 1 },
+    ]);
+  });
+
+  it('re-plans only Asha: everyone else keeps their own work, and only the QC blocks for Asha\'s Jobs move', () => {
+    const before = current();
+    const p = asha();
+
+    expect(p.pulledIn).toEqual([]);
+    const own = (s: Schedule) => s.allocations
+      .filter((a) => a.designerId !== 'asha' && s.jobs.find((j) => j.id === a.jobId)!.designerId !== 'asha')
+      .map((a) => `${a.designerId} d${a.day} ${a.jobId} ${a.kind} ${a.hours}h`)
+      .sort();
+    expect(own(p.schedule)).toEqual(own(before));
+    expect(p.schedule.allocations.filter((a) => a.designerId === 'asha' && a.day <= 2)).toEqual([]);
+  });
+
+  it('any Division: the investor deck goes to Elena, which brings Asha\'s reviews forward', () => {
+    const p = asha(anyDivision);
+
+    expect(moves(p)).toEqual([['J1', { from: 'asha', to: 'elena' }]]);
+    expect(atRiskOf(p)).toEqual([
+      ['J1', ['production-late', 'qc-late']], ['J2', ['production-late', 'qc-late']], ['J7', ['qc-late']],
+    ]);
+  });
+
+  it('any Division, with the brochure marked Critical too: it goes to Farah and is on time, with Ben pulled in to review it', () => {
+    const p = asha(anyDivision, { decisions: { J2: 'critical' } });
+
+    expect(p.leaveDecisions.find((d) => d.jobId === 'J2')).toEqual({ jobId: 'J2', suggested: 'held', decision: 'critical', onTime: true });
+    expect(moves(p)).toEqual([['J1', { from: 'asha', to: 'elena' }], ['J2', { from: 'asha', to: 'farah' }]]);
+    expect(p.pulledIn).toEqual([{ designerId: 'ben', forJobs: ['J2'] }]);
+    expect(p.reviewerSuggestions.find((x) => x.jobId === 'J2')).toEqual({ jobId: 'J2', from: 'ben', to: 'gopal', qcFinish: 3 });
   });
 });
 
@@ -570,6 +661,59 @@ describe('planning invariants: less capacity on the sample team', () => {
           expect(squeezed, c.jobId).toBe(true);
         }
       }
+    });
+  });
+});
+
+describe('planning invariants: emergency leave on the sample team', () => {
+  const leaves: [string, Extract<Change, { type: 'leave' }>][] = [
+    ['Asha away Mon to Wed', { type: 'leave', designerId: 'asha', from: 0, to: 2 }],
+    ['Asha away Mon to Wed, the brochure Critical', { type: 'leave', designerId: 'asha', from: 0, to: 2, decisions: { J2: 'critical' } }],
+    ['Ben away on Tuesday, his teaser in progress Held', { type: 'leave', designerId: 'ben', from: 1, to: 1, decisions: { J4: 'held' } }],
+    ['Chitra away the second week', { type: 'leave', designerId: 'chitra', from: 5, to: 9 }],
+    ['Farah away for the rest of the window', { type: 'leave', designerId: 'farah', from: 2, to: 14 }],
+  ];
+  describe.each(settingsCases)('%s', (_label, settings) => {
+    const current = replan(sampleTeam(), settings).schedule;
+
+    it.each(leaves)('%s', (_, change) => {
+      const p = proposeReflow(current, change, settings);
+      const after = p.schedule;
+      const label = change.designerId;
+      expectWorkableMoves(current, p, settings, label);
+      expectWorkableSuggestions(p, label);
+
+      expect(after.jobs.map((j) => [j.id, j.deadline])).toEqual(current.jobs.map((j) => [j.id, j.deadline]));
+      for (const d of p.leaveDecisions) {
+        const job = current.jobs.find((j) => j.id === d.jobId)!;
+        expect([job.designerId, d.suggested], d.jobId).toEqual([change.designerId, job.deadline - change.from <= 2 ? 'critical' : 'held']);
+        expect(d.decision, d.jobId).toBe(change.decisions?.[d.jobId] ?? d.suggested);
+        expect(after.jobs.find((j) => j.id === d.jobId), d.jobId).toMatchObject(d.decision === 'held'
+          ? { heldUntil: change.to + 1, renegotiate: true }
+          : { critical: true });
+      }
+      for (const a of after.allocations) {
+        const k = `${a.designerId} d${a.day}`;
+        const hours = after.allocations.filter((x) => x.designerId === a.designerId && x.day === a.day).reduce((t, x) => t + x.hours, 0);
+        expect(hours, k).toBeLessThanOrEqual(rawCapacity(after, a.designerId, a.day) + 1e-9);
+        expect(after.leave[a.designerId] ?? [], k).not.toContain(a.day);
+        expect(a.day, `${k} ${a.jobId}`).toBeGreaterThanOrEqual(after.jobs.find((j) => j.id === a.jobId)!.heldUntil ?? 0);
+      }
+      for (const job of after.jobs) {
+        const mine = after.allocations.filter((a) => a.jobId === job.id);
+        const finish = Math.max(...mine.filter((a) => a.kind === 'production').map((a) => a.day));
+        for (const a of mine.filter((x) => x.kind === 'production')) expect(a.designerId, job.id).toBe(job.designerId);
+        for (const a of mine.filter((x) => x.kind === 'qc')) expect([a.designerId, a.day >= finish], job.id).toEqual([job.reviewerId, true]);
+      }
+      if (settings.contiguous) expectContiguous(after, label);
+      // Designers who aren't away or pulled in keep their own work, and the QC blocks they do for it. A Job given to
+      // one of them only takes their free time.
+      const inPlay = new Set([change.designerId, ...p.pulledIn.map((x) => x.designerId)]);
+      const moved = new Set(p.changes.filter((c) => c.reassigned).map((c) => c.jobId));
+      const designerOf = new Map(current.jobs.map((j) => [j.id, j.designerId]));
+      const frozen = (s: Schedule) => s.allocations.filter((a) =>
+        !inPlay.has(a.designerId) && !inPlay.has(designerOf.get(a.jobId)!) && !moved.has(a.jobId));
+      expect(frozen(after)).toEqual(frozen(current));
     });
   });
 });

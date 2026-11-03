@@ -1,7 +1,9 @@
 import * as React from 'react';
 import type { Confirmation, ScheduleAdapter } from '../adapter';
-import { capacityOf, outcomesOf, proposeReflow, qcBlockHours, utilization } from '../engine';
-import type { Allocation, AtRiskReason, Change, Day, Designer, Job, JobOutcome, PlanningSettings, Schedule } from '../engine';
+import { capacityOf, jobsAffectedByLeave, outcomesOf, proposeReflow, qcBlockHours, suggestLeaveDecision, utilization } from '../engine';
+import type {
+  Allocation, AtRiskReason, Change, Day, Designer, Job, JobOutcome, LeaveDecisionKind, PlanningSettings, Schedule,
+} from '../engine';
 
 // Renders the schedule and proposals, and collects changes from the Lead. Every number shown comes from
 // the engine; nothing here plans.
@@ -71,6 +73,11 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
   };
   // A Reviewer change joins the pending change if there is one, so the proposal is built again with it.
   const changeReviewer = (jobId: string, reviewerId: string) => propose(withReviewer(pending?.change ?? null, jobId, reviewerId));
+  // Overriding a leave decision builds the leave's proposal again with it.
+  const decideLeave = (jobId: string, decision: LeaveDecisionKind) => {
+    if (pending?.change.type !== 'leave') return;
+    propose({ ...pending.change, decisions: { ...pending.change.decisions, [jobId]: decision } });
+  };
   // Cancelling a change that fits drops the proposal: nothing was saved, so the plan is as it was.
   const cancel = () => {
     setPending(null);
@@ -103,6 +110,7 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
               <button type="button" onClick={() => setAdding('urgent-job')}>Add urgent Job</button>
               <button type="button" onClick={() => setAdding('interruption')}>Log an Interruption</button>
               <button type="button" onClick={() => setAdding('holiday')}>Add a public holiday</button>
+              <button type="button" onClick={() => setAdding('leave')}>Record emergency leave</button>
             </>
           )}
           {!adding && (
@@ -127,6 +135,9 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
         <InterruptionForm schedule={schedule} division={division} onPropose={propose} onCancel={() => setAdding(null)} />
       )}
       {adding === 'holiday' && <HolidayForm schedule={schedule} onPropose={propose} onCancel={() => setAdding(null)} />}
+      {adding === 'leave' && (
+        <LeaveForm schedule={schedule} division={division} onPropose={propose} onCancel={() => setAdding(null)} />
+      )}
       {adding === 'change-reviewer' && (
         <ReviewerForm
           schedule={pending ? pending.proposal.schedule : schedule}
@@ -146,6 +157,7 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
           onReject={decide((p) => adapter.reject(p))}
           onCancel={cancel}
           onAcceptReviewer={changeReviewer}
+          onDecideLeave={decideLeave}
         />
       )}
       {saveError && <div className="ct-message ct-error">{saveError}</div>}
@@ -330,6 +342,80 @@ function HolidayForm({ schedule, onPropose, onCancel }: Omit<ChangeFormProps, 'd
   );
 }
 
+// A Designer's emergency leave. The Jobs it affects are listed as the Lead picks the days, each with the suggested
+// decision, which the Lead may override.
+function LeaveForm({ schedule, division, onPropose, onCancel }: ChangeFormProps): React.ReactElement {
+  const [designerId, setDesignerId] = React.useState('');
+  const [from, setFrom] = React.useState('');
+  const [to, setTo] = React.useState('');
+  const [decisions, setDecisions] = React.useState<Record<string, LeaveDecisionKind>>({});
+  const designers = schedule.designers.filter((d) => !division || d.division === division);
+  const shown = designers.length ? designers : schedule.designers;
+  const valid = shown.some((d) => d.id === designerId) && from !== '' && to !== '' && Number(to) >= Number(from);
+  const affected = valid ? jobsAffectedByLeave(schedule, designerId, Number(from), Number(to)) : [];
+  const decisionOf = (job: Job) => decisions[job.id] ?? suggestLeaveDecision(job, Number(from));
+
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!valid) return;
+    const chosen = Object.fromEntries(affected.map((j) => [j.id, decisionOf(j)]));
+    onPropose({ type: 'leave', designerId, from: Number(from), to: Number(to), decisions: chosen });
+  };
+
+  return (
+    <form className="ct-panel ct-form" onSubmit={submit}>
+      <h3>Record emergency leave</h3>
+      <label>
+        Designer{' '}
+        <select value={designerId} onChange={(e) => setDesignerId(e.target.value)}>
+          <option value="">Choose…</option>
+          {shown.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+        </select>
+      </label>
+      <label>
+        From{' '}
+        <select value={from} onChange={(e) => setFrom(e.target.value)}>
+          <option value="">Choose…</option>
+          {schedule.calendar.days.map((iso, d) => <option key={iso} value={d}>{dayLabel(iso)}</option>)}
+        </select>
+      </label>
+      <label>
+        To{' '}
+        <select value={to} onChange={(e) => setTo(e.target.value)}>
+          <option value="">Choose…</option>
+          {schedule.calendar.days.map((iso, d) => (
+            <option key={iso} value={d} disabled={from !== '' && d < Number(from)}>{dayLabel(iso)}</option>
+          ))}
+        </select>
+      </label>
+      {valid && (affected.length === 0 ? <p>No Job of theirs is planned or due during the leave.</p> : (
+        <div>
+          Affected Jobs (Critical Jobs may go to someone else; Held Jobs wait for the return):
+          <ul>
+            {affected.map((j) => (
+              <li key={j.id}>
+                <strong>{j.title}</strong> (due {dayLabel(schedule.calendar.days[j.deadline])}, suggested{' '}
+                {decisionLabel(suggestLeaveDecision(j, Number(from)))}){' '}
+                <select
+                  value={decisionOf(j)}
+                  onChange={(e) => setDecisions({ ...decisions, [j.id]: e.target.value as LeaveDecisionKind })}
+                >
+                  <option value="critical">{decisionLabel('critical')}</option>
+                  <option value="held">{decisionLabel('held')}</option>
+                </select>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+      <div className="ct-actions">
+        <button type="submit" disabled={!valid}>Check the plan</button>
+        <button type="button" onClick={onCancel}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
 interface ReviewerFormProps {
   schedule: Schedule; // the pending proposal's, when there is one, so a Job it adds can be chosen
   division?: string;
@@ -476,12 +562,13 @@ interface ProposalPanelProps {
   onReject: () => void;
   onCancel: () => void;
   onAcceptReviewer: (jobId: string, reviewerId: string) => void; // builds the proposal again with the suggested Reviewer
+  onDecideLeave: (jobId: string, decision: LeaveDecisionKind) => void; // builds the leave's proposal again with it
 }
 
 // What the change does, before and after, with the Jobs At-risk afterwards and the engine's notes. A change that
 // fits is confirmed or cancelled; a reflow is approved or rejected, and the rejection is recorded.
 function ProposalPanel(props: ProposalPanelProps): React.ReactElement {
-  const { pending, saving, showCurrent, onShowCurrent, onApprove, onReject, onCancel, onAcceptReviewer } = props;
+  const { pending, saving, showCurrent, onShowCurrent, onApprove, onReject, onCancel, onAcceptReviewer, onDecideLeave } = props;
   const { proposal } = pending;
   const s = proposal.schedule;
   const fits = proposal.kind === 'fits';
@@ -523,6 +610,7 @@ function ProposalPanel(props: ProposalPanelProps): React.ReactElement {
                 Reviewer: {designerName(s, c.reviewer.from)} → {designerName(s, c.reviewer.to)}
               </div>
             )}
+            {c.leave && <div className="ct-reassigned">{leaveText(s, job, c.leave === 'held')}</div>}
             <div>Before: {c.before === null ? 'new Job' : describePieces(s, c.before)}</div>
             <div>After: {describePieces(s, c.after)}</div>
             {outcome?.atRisk && <div className="ct-error">At-risk: {outcome.reasons.map(reasonText).join('; ')}</div>}
@@ -541,6 +629,27 @@ function ProposalPanel(props: ProposalPanelProps): React.ReactElement {
           </ul>
         </div>
       ))}
+      {proposal.leaveDecisions.length > 0 && (
+        <div>
+          Jobs affected by the leave:
+          <ul>
+            {proposal.leaveDecisions.map((d) => {
+              const other = d.decision === 'critical' ? 'held' : 'critical';
+              return (
+                <li key={d.jobId}>
+                  <strong>{s.jobs.find((j) => j.id === d.jobId)!.title}</strong>:{' '}
+                  {decisionLabel(d.decision)}
+                  {d.decision !== d.suggested && ' (overriding the suggestion)'}
+                  {d.onTime ? ', on time' : ', At-risk'}{' '}
+                  <button type="button" onClick={() => onDecideLeave(d.jobId, other)} disabled={saving}>
+                    Make {decisionLabel(other)}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
       {proposal.reviewerSuggestions.length > 0 && (
         <div>
           Suggested Reviewers:
@@ -758,7 +867,20 @@ function pieceTitle(s: Schedule, job: Job, kind: Allocation['kind'], outcome: Jo
     ];
   if (days.length > 1) lines.push(`Split across ${days.map((d) => dayLabel(s.calendar.days[d])).join(', ')}`);
   if (outcome?.atRisk) lines.push('At-risk: ' + outcome.reasons.map(reasonText).join('; '));
+  if (kind === 'production' && (job.critical || outcome?.held)) lines.push(leaveText(s, job, !!outcome?.held));
   return lines.join('\n');
+}
+
+function decisionLabel(d: LeaveDecisionKind): string {
+  return d === 'critical' ? 'Critical' : 'Held';
+}
+
+// e.g. "Held until Thu 5 Nov · deadline flagged for renegotiation"
+function leaveText(s: Schedule, job: Job, held: boolean): string {
+  if (!held) return decisionLabel('critical');
+  const until = s.calendar.days[job.heldUntil!];
+  return `Held until ${until ? dayLabel(until) : 'after the planning window'}`
+    + (job.renegotiate ? ' · deadline flagged for renegotiation' : '');
 }
 
 function reasonText(r: AtRiskReason): string {

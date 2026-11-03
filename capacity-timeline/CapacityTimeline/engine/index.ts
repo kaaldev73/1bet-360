@@ -2,6 +2,6 @@
 // Everything else in this folder is internal.
 
 export * from './types';
-export { outcomesOf, proposeReflow, qcBlockHours } from './reflow';
+export { jobsAffectedByLeave, outcomesOf, proposeReflow, qcBlockHours, suggestLeaveDecision } from './reflow';
 export { capacityOf, utilization } from './capacity';
 export type { Utilization } from './capacity';

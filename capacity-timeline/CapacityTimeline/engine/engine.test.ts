@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { capacityOf, defaultSettings, outcomesOf, proposeReflow, qcBlockHours, utilization } from './index';
+import {
+  capacityOf, defaultSettings, jobsAffectedByLeave, outcomesOf, proposeReflow, qcBlockHours, suggestLeaveDecision, utilization,
+} from './index';
 import type { Change, Designer, Job, PlanningSettings, Proposal, Schedule } from './index';
 
 const designer = (id: string, more: Partial<Designer> = {}): Designer => ({
@@ -33,7 +35,7 @@ describe('replan', () => {
     expect(p.kind).toBe('reflow');
     expect(plan(p)).toEqual(['asha d0 J1 7h', 'asha d1 J1 3h', 'reviewer d1 J1 QC 1.5h']);
     expect(p.outcomes).toEqual([
-      { jobId: 'J1', designerId: 'asha', finish: 1, qcFinish: 1, atRisk: false, reasons: [], pieces: 2 },
+      { jobId: 'J1', designerId: 'asha', finish: 1, qcFinish: 1, atRisk: false, reasons: [], held: false, pieces: 2 },
     ]);
   });
 
@@ -619,7 +621,7 @@ describe('QC blocks', () => {
 
     expect(plan(p)).toContain('ben d1 J1 QC 1.5h');
     expect(p.outcomes.find((o) => o.jobId === 'J1')).toEqual({
-      jobId: 'J1', designerId: 'asha', finish: 0, qcFinish: 1, atRisk: true, reasons: [{ kind: 'qc-late' }], pieces: 1,
+      jobId: 'J1', designerId: 'asha', finish: 0, qcFinish: 1, atRisk: true, reasons: [{ kind: 'qc-late' }], held: false, pieces: 1,
     });
   });
 
@@ -798,6 +800,182 @@ describe('Reviewer suggestions', () => {
   });
 });
 
+describe('emergency leave', () => {
+  // Asha is in progress on J1, due Tuesday, which fills her Monday. J2 fills her Tuesday and is due Friday. Ben, in her
+  // Division with her Skill, is free. Both Jobs are reviewed by the default "reviewer".
+  const team = (more: Designer[] = [designer('ben')]) => replan(schedule(
+    [designer('asha'), ...more],
+    [job('J1', 'asha', 7, 1, { estimatedHours: 10, status: 'wip' }), job('J2', 'asha', 7, 4)],
+  )).schedule;
+  const leave = (s: Schedule, more: Partial<Extract<Change, { type: 'leave' }>> = {}, settings: PlanningSettings = defaultSettings) =>
+    proposeReflow(s, { type: 'leave', designerId: 'asha', from: 0, to: 1, ...more }, settings);
+  const jobOf = (p: Proposal, id: string) => p.schedule.jobs.find((j) => j.id === id)!;
+
+  it('affects the absent Designer\'s active Jobs with production planned inside the leave, or a deadline inside it', () => {
+    const s = replan(schedule(
+      [designer('asha'), designer('ben')],
+      [
+        job('inside', 'asha', 7, 1), // planned Monday
+        job('later', 'asha', 7, 4), // planned Wednesday
+        job('due', 'asha', 3, 2, { remainingHours: 0, estimatedHours: 3 }), // done, so not active
+        job('due-wed', 'asha', 7, 2, { reviewerId: 'ben' }), // planned Tuesday, due Wednesday
+        job('bens', 'ben', 7, 2), // someone else's
+      ],
+    )).schedule;
+
+    expect(jobsAffectedByLeave(s, 'asha', 0, 0).map((j) => j.id)).toEqual(['inside']);
+    expect(jobsAffectedByLeave(s, 'asha', 2, 3).map((j) => j.id)).toEqual(['later', 'due-wed']);
+  });
+
+  it('suggests Critical when the deadline is within 2 working days of the leave starting, otherwise Held', () => {
+    expect([0, 1, 2, 3].map((deadline) => suggestLeaveDecision(job('J', 'asha', 7, deadline), 0)))
+      .toEqual(['critical', 'critical', 'critical', 'held']);
+    expect(suggestLeaveDecision(job('J', 'asha', 7, 4), 2)).toBe('critical');
+  });
+
+  it('puts the leave on the schedule and lists each affected Job with the suggested and the Lead\'s decision', () => {
+    const p = leave(team(), { decisions: { J2: 'critical' } });
+
+    expect(p.kind).toBe('reflow');
+    expect(p.schedule.leave).toEqual({ asha: [0, 1] });
+    expect(p.leaveDecisions).toEqual([
+      { jobId: 'J1', suggested: 'critical', decision: 'critical', onTime: true },
+      { jobId: 'J2', suggested: 'held', decision: 'critical', onTime: true },
+    ]);
+    expect([jobOf(p, 'J1').critical, jobOf(p, 'J2').critical]).toEqual([true, true]);
+  });
+
+  it('reassigns a Critical Job, even in progress, to someone in scope with the Skill', () => {
+    const p = leave(team());
+
+    expect(p.changes.find((c) => c.jobId === 'J1')!.reassigned).toEqual({ from: 'asha', to: 'ben' });
+    expect(plan(p).filter((line) => line.includes('J1'))).toEqual(['ben d0 J1 7h', 'reviewer d0 J1 QC 1.5h']);
+    expect(p.notes).toContain('"J1" moves from asha to ben, into ben\'s free time.');
+  });
+
+  it('keeps a Critical Job with the absent Designer when the scope is reshuffle only, and says so', () => {
+    const p = leave(team(), {}, { ...defaultSettings, scope: 'designer' });
+
+    expect(p.changes.filter((c) => c.reassigned)).toEqual([]);
+    expect(p.outcomes.find((o) => o.jobId === 'J1')!.atRisk).toBe(true);
+    expect(p.notes).toContain('Critical Job "J1" stays with asha: the reassignment scope is reshuffle only.');
+  });
+
+  it('pauses a Held Job until the Designer returns, and flags it for deadline renegotiation', () => {
+    const p = leave(team());
+
+    expect(plan(p).filter((line) => line.includes('J2'))).toEqual(['asha d2 J2 7h', 'reviewer d2 J2 QC 1.5h']);
+    expect(jobOf(p, 'J2')).toMatchObject({ heldUntil: 2, renegotiate: true });
+    expect(p.outcomes.find((o) => o.jobId === 'J2')).toMatchObject({ held: true, atRisk: false });
+    expect(p.changes.find((c) => c.jobId === 'J2')!.leave).toBe('held');
+    expect(p.changes.find((c) => c.jobId === 'J1')!.leave).toBe('critical');
+  });
+
+  it('shows which Held Jobs would still make their deadline, and flags them all the same', () => {
+    // J2 is still on time on Wednesday. Due Thursday instead, with a 3-day leave and J1 Held too, it lands on Friday.
+    const s = team();
+    const tight = { ...s, jobs: s.jobs.map((j) => (j.id === 'J2' ? { ...j, deadline: 3 } : j)) };
+
+    expect(leave(s).leaveDecisions.find((d) => d.jobId === 'J2')!.onTime).toBe(true);
+    expect(leave(s).notes).toContain('"J2" is Held until 2026-11-04 and would still make its deadline. '
+      + 'It is flagged for deadline renegotiation with the Stakeholder all the same.');
+    const late = leave(tight, { to: 2, decisions: { J1: 'held' } });
+    expect(late.leaveDecisions.map((d) => [d.jobId, d.decision, d.onTime])).toEqual([['J1', 'held', false], ['J2', 'held', false]]);
+    expect(late.notes).toContain('"J2" is Held until 2026-11-05. Its deadline is flagged for renegotiation with the Stakeholder.');
+  });
+
+  it('never moves a Held Job to someone else, and pulls no one in for it', () => {
+    // J1 Held as well: both wait for Asha, and J1 is late, but Ben is free.
+    const p = leave(team(), { decisions: { J1: 'held' } });
+
+    expect(p.changes.filter((c) => c.reassigned)).toEqual([]);
+    expect(p.pulledIn).toEqual([]);
+    expect(plan(p).filter((line) => line.startsWith('asha'))).toEqual(['asha d2 J1 7h', 'asha d3 J2 7h']);
+  });
+
+  it('says when no one can take a Critical Job, and whether changing its Reviewer would free someone to take it', () => {
+    // Ben has the Skill but reviews J1. The default "reviewer" is in another Division.
+    const s = team();
+    const reviewedByBen = replan({ ...s, jobs: s.jobs.map((j) => (j.id === 'J1' ? { ...j, reviewerId: 'ben' } : j)) }).schedule;
+
+    const p = leave(reviewedByBen);
+
+    expect(p.changes.filter((c) => c.reassigned)).toEqual([]);
+    expect(p.notes).toContain('Critical Job "J1" stays with asha: no one else within the reassignment scope can take it '
+      + 'and finish it sooner. ben has the "print" Skill but is its Reviewer: giving "J1" another Reviewer would free ben to take it.');
+    // Without Ben, there is no one to name.
+    const alone = leave(team([]));
+    expect(alone.notes).toContain('Critical Job "J1" stays with asha: no one else within the reassignment scope can take it '
+      + 'and finish it sooner.');
+  });
+
+  it('shows the QC blocks the absent Designer was due to do as needing another Reviewer, with suggestions', () => {
+    // Ben's Job is reviewed by Asha on Monday. Chitra could take the review instead.
+    const s = replan(schedule(
+      [designer('asha'), designer('ben'), designer('chitra')],
+      [job('B1', 'ben', 6, 3, { reviewerId: 'asha' })],
+    )).schedule;
+
+    const p = leave(s);
+
+    expect(p.kind).toBe('reflow');
+    expect(p.reviewerSuggestions).toEqual([{ jobId: 'B1', from: 'asha', to: 'chitra', qcFinish: 0 }]);
+    expect(p.notes).toEqual([
+      'asha\'s emergency leave from 2026-11-02 to 2026-11-03 affects work already planned, so this reflow re-plans '
+        + 'asha\'s days. Everyone else\'s own work stays where it is.',
+      'asha was due to do the QC block for "B1" while away. It needs another Reviewer, or waits for asha\'s return.',
+      'chitra could review "B1" instead of asha, and finish its QC block by the deadline.',
+    ]);
+    expect(plan(p)).toContain('asha d2 B1 QC 1h');
+  });
+
+  it('makes a Held Job Critical on a later leave, so it may move, and a Critical Job Held, keeping its deadline flagged', () => {
+    // After the first leave, J2 is Held until Wednesday and J1 is Critical, with Ben. A second leave on Wednesday
+    // makes J2, now due within 2 days, Critical; Ben's leave on Monday makes J1 Held.
+    const first = leave(team()).schedule;
+
+    const again = proposeReflow(first, { type: 'leave', designerId: 'asha', from: 2, to: 2 }, defaultSettings);
+    const ben = proposeReflow(first, { type: 'leave', designerId: 'ben', from: 0, to: 0, decisions: { J1: 'held' } }, defaultSettings);
+
+    expect(jobOf(again, 'J2')).toMatchObject({ critical: true, heldUntil: undefined, renegotiate: true });
+    expect(again.changes.find((c) => c.jobId === 'J2')!.leave).toBe('critical');
+    expect(jobOf(ben, 'J1')).toMatchObject({ critical: undefined, heldUntil: 1, renegotiate: true });
+  });
+
+  it('lets a Held Job resume once its return is no longer after the start of the planning window', () => {
+    // J2 was Held until Monday, the window's first day: it is planned from Monday and may move again.
+    const s = team();
+    const resumed = { ...s, jobs: s.jobs.map((j) => (j.id === 'J2' ? { ...j, heldUntil: 0, renegotiate: true } : j)) };
+
+    const p = replan(resumed);
+
+    expect(p.outcomes.find((o) => o.jobId === 'J2')!.held).toBe(false);
+    expect(plan(p)).toContain('asha d1 J2 7h');
+  });
+
+  it('fits when the absent Designer has nothing planned or due during the leave', () => {
+    const s = team();
+
+    const p = proposeReflow(s, { type: 'leave', designerId: 'asha', from: 2, to: 3 }, defaultSettings);
+
+    expect(p.kind).toBe('fits');
+    expect(p.schedule.allocations).toEqual(s.allocations);
+    expect(p.schedule.leave).toEqual({ asha: [2, 3] });
+    expect(p.leaveDecisions).toEqual([]);
+    expect(p.notes).toEqual(['asha\'s emergency leave from 2026-11-04 to 2026-11-05 leaves room for everything already planned.']);
+  });
+
+  it('is refused for an unknown Designer, days outside the window, the wrong way round, or a decision on a Job it doesn\'t affect', () => {
+    const s = team();
+    const tryLeave = (more: Partial<Extract<Change, { type: 'leave' }>>) => () => leave(s, more);
+
+    expect(tryLeave({ designerId: 'zoe' })).toThrow('Unknown Designer "zoe"');
+    expect(tryLeave({ to: 5 })).toThrow('Day 5 is outside the planning window');
+    expect(tryLeave({ from: 1, to: 0 })).toThrow('Leave can\'t end before it starts');
+    expect(tryLeave({ from: 3, to: 4, decisions: { J1: 'held' } })).toThrow('The leave doesn\'t affect "J1"');
+  });
+});
+
 describe('capacityOf', () => {
   const s = schedule(
     [designer('asha', { office: 'South', productionCapacity: 6 })],
@@ -859,9 +1037,9 @@ describe('outcomesOf', () => {
     });
 
     expect(outcomesOf(s)).toEqual([
-      { jobId: 'J1', designerId: 'asha', finish: 2, qcFinish: 2, atRisk: true, reasons: [{ kind: 'production-late' }, { kind: 'qc-late' }], pieces: 1 },
-      { jobId: 'J2', designerId: 'asha', finish: 3, qcFinish: null, atRisk: true, reasons: [{ kind: 'production-unplanned', hours: 2 }], pieces: 1 },
-      { jobId: 'J3', designerId: 'asha', finish: 0, qcFinish: 1, atRisk: true, reasons: [{ kind: 'qc-unplanned', hours: 0.5 }], pieces: 1 },
+      { jobId: 'J1', designerId: 'asha', finish: 2, qcFinish: 2, atRisk: true, reasons: [{ kind: 'production-late' }, { kind: 'qc-late' }], held: false, pieces: 1 },
+      { jobId: 'J2', designerId: 'asha', finish: 3, qcFinish: null, atRisk: true, reasons: [{ kind: 'production-unplanned', hours: 2 }], held: false, pieces: 1 },
+      { jobId: 'J3', designerId: 'asha', finish: 0, qcFinish: 1, atRisk: true, reasons: [{ kind: 'qc-unplanned', hours: 0.5 }], held: false, pieces: 1 },
     ]);
   });
 });

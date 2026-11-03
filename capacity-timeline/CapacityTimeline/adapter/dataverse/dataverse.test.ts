@@ -55,7 +55,8 @@ const designerRow = (id: string, more: Partial<DesignerRow> = {}): DesignerRow =
 const jobRow = (id: string, designer: string, more: Partial<JobRow> = {}): JobRow => ({
   obt_jobid: id, obt_name: `Job ${id}`, _obt_designer_value: designer, _obt_reviewer_value: 'ben',
   _obt_skill_value: 'sk-print', obt_jobtype: null, obt_estimatedhours: 10, obt_remaininghours: 10, obt_qcblockhours: null,
-  obt_deadline: '2026-11-05', obt_status: JOB_STATUS.accepted, obt_urgent: false, ...more,
+  obt_deadline: '2026-11-05', obt_status: JOB_STATUS.accepted, obt_urgent: false, obt_critical: false, obt_helduntil: null,
+  obt_renegotiate: false, ...more,
 });
 
 describe('Dataverse adapter', () => {
@@ -309,6 +310,35 @@ describe('Dataverse adapter', () => {
 
       expect(await load(scheduleToRows(changed, SAMPLE_WINDOW), SAMPLE_WINDOW)).toEqual(changed);
     });
+
+    it('keeps Critical Jobs, and Held Jobs with their return day and renegotiation flag', async () => {
+      const s = await fixtureAdapter().load();
+      const changed = {
+        ...s,
+        jobs: s.jobs.map((j) => (j.id === 'J1' ? { ...j, critical: true }
+          : j.id === 'J2' ? { ...j, heldUntil: 3, renegotiate: true } : j)),
+      };
+
+      expect(await load(scheduleToRows(changed, SAMPLE_WINDOW), SAMPLE_WINDOW)).toEqual(changed);
+    });
+
+    it('loads a Held Job\'s return day as a working day of the window, even at or before its start', async () => {
+      const rows: Rows = {
+        obt_designer: [designerRow('asha'), designerRow('ben')],
+        obt_skill: [{ obt_skillid: 'sk-print', obt_name: 'print' }],
+        obt_designer_skill: [],
+        obt_job: [
+          jobRow('J1', 'asha', { obt_helduntil: '2026-11-02', obt_renegotiate: true }),
+          jobRow('J2', 'asha', { obt_helduntil: '2026-11-03', obt_renegotiate: true }),
+        ],
+        obt_plannedallocation: [], obt_leave: [], obt_publicholiday: [], obt_interruption: [],
+      };
+
+      const jobs = (await load(rows)).jobs;
+
+      // The engine treats J1 as resumed: its return isn't after the window start.
+      expect(jobs.map((j) => [j.id, j.heldUntil, j.renegotiate])).toEqual([['J1', 0, true], ['J2', 1, true]]);
+    });
   });
   describe('confirming a proposal', () => {
     // The sample team as seeded, with readable ids for created rows.
@@ -456,6 +486,31 @@ describe('Dataverse adapter', () => {
       expect(byPiece(loaded)).toEqual(byPiece(proposal.schedule));
       const audit = creates(store.commits[0]).find((w) => w.table === 'obt_reflowproposal')!.row;
       expect(audit).toMatchObject({ obt_name: 'Reviewer of "Town hall deck": Farah', obt_changeddesigners: JSON.stringify(['asha', 'farah']) });
+    });
+
+    it('approves emergency leave: the leave, the Critical and Held flags and the moved pieces, in one commit', async () => {
+      const { store, adapter } = seeded();
+      // The engine's walkthrough "leave": Asha is away Mon to Wed.
+      const change: Change = { type: 'leave', designerId: 'asha', from: 0, to: 2 };
+      const proposal = proposeReflow(await adapter.load(), change, defaultSettings);
+      expect(proposal.kind).toBe('reflow');
+
+      await adapter.confirm({ change, proposal });
+
+      expect(store.commits).toHaveLength(1);
+      expect(creates(store.commits[0])[0]).toEqual({
+        table: 'obt_leave',
+        row: { obt_leaveid: 'new-1', _obt_designer_value: 'asha', obt_startdate: '2026-11-02', obt_enddate: '2026-11-04' },
+      });
+      expect(store.commits[0].filter((w) => w.table === 'obt_job')).toEqual([
+        { table: 'obt_job', id: 'J1', update: { obt_critical: true, obt_helduntil: null } },
+        { table: 'obt_job', id: 'J2', update: { obt_critical: false, obt_helduntil: '2026-11-05', obt_renegotiate: true } },
+        { table: 'obt_job', id: 'J3', update: { obt_critical: false, obt_helduntil: '2026-11-05', obt_renegotiate: true } },
+      ]);
+      expect(creates(store.commits[0]).find((w) => w.table === 'obt_reflowproposal')!.row).toMatchObject({
+        obt_name: 'Emergency leave: Asha, 2026-11-02 to 2026-11-04',
+      });
+      expect(byPiece(await adapter.load())).toEqual(byPiece(proposal.schedule));
     });
 
     it('saves an Interruption that fits: the Interruption and the audit record, in one commit', async () => {

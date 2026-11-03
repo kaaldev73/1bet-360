@@ -63,6 +63,9 @@ export interface JobRow {
   obt_status: number; // JOB_STATUS
   obt_qcblockhours: number | null; // QC block size the Lead entered; not read until ticket 12's Lead-entered option
   obt_urgent: boolean; // added by a Lead as urgent work
+  obt_critical: boolean; // the Lead marked it Critical on emergency leave, so it may be reassigned even in progress
+  obt_helduntil: string | null; // Held on emergency leave: nothing is planned before this date, the Designer's return
+  obt_renegotiate: boolean; // its deadline is flagged for renegotiation with the Stakeholder
 }
 
 export interface PlannedAllocationRow {
@@ -150,6 +153,7 @@ export const COLUMNS: { [T in Table]: (keyof Tables[T])[] } = {
   obt_job: [
     'obt_jobid', 'obt_name', '_obt_designer_value', '_obt_reviewer_value', '_obt_skill_value', 'obt_jobtype',
     'obt_estimatedhours', 'obt_remaininghours', 'obt_deadline', 'obt_status', 'obt_qcblockhours', 'obt_urgent',
+    'obt_critical', 'obt_helduntil', 'obt_renegotiate',
   ],
   obt_plannedallocation: [
     'obt_plannedallocationid', '_obt_job_value', '_obt_designer_value', 'obt_date', 'obt_hours', 'obt_kind',
@@ -164,10 +168,12 @@ export const COLUMNS: { [T in Table]: (keyof Tables[T])[] } = {
 };
 
 // The tables the timeline writes to when the Lead approves or rejects a proposal or saves Planning settings, and
-// the rows it creates in them. An approved Interruption or regional public holiday is saved with its proposal.
+// the rows it creates in them. An approved Interruption, regional public holiday or emergency leave is saved with its
+// proposal.
 export interface WriteTables {
   obt_job: JobRow;
   obt_plannedallocation: PlannedAllocationRow;
+  obt_leave: LeaveRow;
   obt_interruption: InterruptionRow;
   obt_publicholiday: PublicHolidayRow;
   obt_reflowproposal: ReflowProposalRow;
@@ -181,10 +187,14 @@ export interface RowDelete {
   id: string;
 }
 // Saving Planning settings changes the existing record's columns. Approving a reassignment changes a Job's Designer,
-// and approving a Reviewer change its Reviewer.
+// approving a Reviewer change its Reviewer, and approving emergency leave its Critical or Held flags.
 export type RowUpdate =
   | { table: 'obt_planningsettings'; id: string; update: Partial<PlanningSettingsRow> }
-  | { table: 'obt_job'; id: string; update: Partial<Pick<JobRow, '_obt_designer_value' | '_obt_reviewer_value'>> };
+  | {
+    table: 'obt_job';
+    id: string;
+    update: Partial<Pick<JobRow, '_obt_designer_value' | '_obt_reviewer_value' | 'obt_critical' | 'obt_helduntil' | 'obt_renegotiate'>>;
+  };
 export type RowWrite = RowCreate | RowDelete | RowUpdate;
 
 // How each written table's lookups are sent: `_<column>_value` becomes `<navigation property>@odata.bind`
@@ -201,6 +211,9 @@ export const LOOKUPS: { [T in WriteTable]: Record<string, { navigation: string; 
     _obt_job_value: { navigation: 'obt_Job', entitySet: 'obt_jobs' },
     _obt_designer_value: { navigation: 'obt_Designer', entitySet: 'obt_designers' },
   },
+  obt_leave: {
+    _obt_designer_value: { navigation: 'obt_Designer', entitySet: 'obt_designers' },
+  },
   obt_interruption: {
     _obt_designer_value: { navigation: 'obt_Designer', entitySet: 'obt_designers' },
   },
@@ -212,6 +225,7 @@ export const LOOKUPS: { [T in WriteTable]: Record<string, { navigation: string; 
 export const ENTITY_SETS: { [T in WriteTable]: string } = {
   obt_job: 'obt_jobs',
   obt_plannedallocation: 'obt_plannedallocations',
+  obt_leave: 'obt_leaves',
   obt_interruption: 'obt_interruptions',
   obt_publicholiday: 'obt_publicholidaies', // as Dataverse pluralises a name ending in y; check against the solution
   obt_reflowproposal: 'obt_reflowproposals',

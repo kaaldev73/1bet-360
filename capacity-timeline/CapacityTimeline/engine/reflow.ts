@@ -1,12 +1,13 @@
 import { capacityOf } from './capacity';
 import type {
-  Allocation, AtRiskReason, Change, Day, Job, JobChange, JobOutcome, PlanningSettings, Proposal, PulledIn, ReviewerSuggestion,
-  Schedule,
+  Allocation, AtRiskReason, Change, Day, Designer, Job, JobChange, JobOutcome, LeaveDecision, LeaveDecisionKind, PlanningSettings, Proposal,
+  PulledIn, ReviewerSuggestion, Schedule,
 } from './types';
 
 const EPS = 1e-9;
 const QC_FRACTION = 0.15;
 const QC_STEP = 0.5; // QC blocks are sized and split in half hours, whatever the split granularity
+const CRITICAL_WITHIN = 2; // working days from the start of emergency leave to a deadline that makes a Job Critical
 
 // 'replan' re-plans every active Job from scratch. Other changes first try to fit without moving anything.
 // Reviewer changes the Lead makes alongside a change only move those Jobs' QC blocks.
@@ -32,6 +33,9 @@ export function proposeReflow(current: Schedule, change: Change, settings: Plann
       break;
     case 'change-reviewer':
       p = proposeReviewerChange(current, withReviewers(review(current), { [change.jobId]: change.reviewerId }), change.jobId, settings);
+      break;
+    case 'leave':
+      p = proposeLeave(current, review(current), change, settings);
       break;
   }
   // The Lead's Reviewer changes alongside the change, on Jobs that were already planned.
@@ -151,6 +155,101 @@ function proposeLessCapacity(
   return reflow(current, next, touched, opening, settings);
 }
 
+// The absent Designer's active Jobs with production planned inside the leave, or with a deadline inside it.
+export function jobsAffectedByLeave(s: Schedule, designerId: string, from: Day, to: Day): Job[] {
+  const inside = (day: Day) => day >= from && day <= to;
+  return activeJobs(s).filter((j) => j.designerId === designerId
+    && (inside(j.deadline) || s.allocations.some((a) => a.jobId === j.id && a.kind === 'production' && inside(a.day))));
+}
+
+// Critical when the Job's deadline is within 2 working days of the leave starting, otherwise Held.
+export function suggestLeaveDecision(job: Job, from: Day): LeaveDecisionKind {
+  return job.deadline - from <= CRITICAL_WITHIN ? 'critical' : 'held';
+}
+
+// Emergency leave closes the Designer's days, so it touches them. Each affected Job is Critical or Held, as suggested
+// unless the Lead decided otherwise: a Critical Job may go to someone else, even in progress; a Held Job waits for the
+// Designer's return, and its deadline is flagged for renegotiation. With no Job affected and nothing planned in the
+// leave, it fits.
+function proposeLeave(
+  current: Schedule, base: Schedule, change: Extract<Change, { type: 'leave' }>, settings: PlanningSettings,
+): Proposal {
+  const { designerId, from, to, decisions = {} } = change;
+  if (!current.designers.some((d) => d.id === designerId)) throw new Error(`Unknown Designer "${designerId}"`);
+  checkDay(current, from);
+  checkDay(current, to);
+  if (to < from) throw new Error('Leave can\'t end before it starts');
+  const affected = jobsAffectedByLeave(current, designerId, from, to);
+  for (const jobId of Object.keys(decisions)) {
+    if (!affected.some((j) => j.id === jobId)) throw new Error(`The leave doesn't affect "${jobId}"`);
+  }
+  const decided = new Map(affected.map((j) => [j.id, decisions[j.id] ?? suggestLeaveDecision(j, from)]));
+  const returnDay = to + 1;
+  const days = Array.from({ length: to - from + 1 }, (_, i) => from + i);
+  const next: Schedule = {
+    ...base,
+    leave: { ...current.leave, [designerId]: [...new Set([...(current.leave[designerId] ?? []), ...days])].sort((a, b) => a - b) },
+    // A Job is Critical or Held, not both: the latest decision replaces an earlier leave's. Its deadline stays flagged.
+    jobs: base.jobs.map((j) => {
+      const decision = decided.get(j.id);
+      if (decision === 'critical') return { ...j, critical: true, heldUntil: undefined };
+      return decision === 'held' ? { ...j, critical: undefined, heldUntil: returnDay, renegotiate: true } : j;
+    }),
+  };
+  const name = namesOf(current, new Set([designerId]));
+  const date = (day: Day) => current.calendar.days[day] ?? 'after the planning window';
+  const what = `${name}'s emergency leave from ${date(from)} to ${date(to)}`;
+  const touched = new Set([designerId]);
+  if (!affected.length) {
+    const fitted = fitIntoFreeTime(current, next, new Set(), settings);
+    const over = overbooked(fitted, fitted.allocations).filter((k) => touched.has(k.designerId));
+    if (!over.length && qcOnTime(fitted, reviewerChanged(current, next))) {
+      return proposal('fits', current, fitted, [`${what} leaves room for everything already planned.`], settings);
+    }
+  }
+  // The QC blocks the absent Designer was due to do while away, unless the Lead gave them another Reviewer.
+  const reviewedWhileAway = new Set(current.allocations
+    .filter((a) => a.kind === 'qc' && a.designerId === designerId && a.day >= from && a.day <= to)
+    .map((a) => a.jobId)
+    .filter((id) => next.jobs.find((j) => j.id === id)!.reviewerId === designerId));
+  const opening = `${what} affects work already planned, so this reflow re-plans ${name}'s days. `
+    + 'Everyone else\'s own work stays where it is.';
+  const p = reflow(current, next, touched, opening, settings, reviewedWhileAway);
+  const outcome = new Map(p.outcomes.map((o) => [o.jobId, o]));
+  const leaveDecisions: LeaveDecision[] = affected.map((j) => ({
+    jobId: j.id, suggested: suggestLeaveDecision(j, from), decision: decided.get(j.id)!, onTime: !outcome.get(j.id)!.atRisk,
+  }));
+  const title = (jobId: string) => `"${next.jobs.find((j) => j.id === jobId)!.title}"`;
+  const heldNotes = leaveDecisions.filter((d) => d.decision === 'held').map((d) => (d.onTime
+    ? `${title(d.jobId)} is Held until ${date(returnDay)} and would still make its deadline. `
+      + 'It is flagged for deadline renegotiation with the Stakeholder all the same.'
+    : `${title(d.jobId)} is Held until ${date(returnDay)}. Its deadline is flagged for renegotiation with the Stakeholder.`));
+  const n = reviewedWhileAway.size;
+  const qcNotes = n
+    ? [`${name} was due to do the QC ${n === 1 ? 'block' : 'blocks'} for ${listOf([...reviewedWhileAway].map(title))} while away. `
+      + (n === 1 ? 'It needs another Reviewer, or waits' : 'They need another Reviewer, or wait') + ` for ${name}'s return.`]
+    : [];
+  // Critical Jobs no one took, still At-risk with the absent Designer.
+  const leftBehind = leaveDecisions.filter((d) => d.decision === 'critical' && !d.onTime
+    && p.schedule.jobs.find((j) => j.id === d.jobId)!.designerId === designerId);
+  const criticalNotes = leftBehind.map((d) => criticalNote(p.schedule, d.jobId, settings));
+  return { ...p, leaveDecisions, notes: [p.notes[0], ...heldNotes, ...qcNotes, ...p.notes.slice(1), ...criticalNotes] };
+}
+
+// Why a Critical Job stays with its absent Designer, and whether its Reviewer could take it if someone else reviewed it.
+function criticalNote(s: Schedule, jobId: string, settings: PlanningSettings): string {
+  const job = s.jobs.find((j) => j.id === jobId)!;
+  const name = (id: string) => namesOf(s, new Set([id]));
+  const stays = `Critical Job "${job.title}" stays with ${name(job.designerId)}: `;
+  if (settings.scope === 'designer') return stays + 'the reassignment scope is reshuffle only.';
+  const reviewer = s.designers.find((d) => d.id === job.reviewerId)!;
+  const couldTake = canTake(s, job, reviewer, settings);
+  return stays + 'no one else within the reassignment scope can take it and finish it sooner.' + (couldTake
+    ? ` ${reviewer.name} has the "${job.skill}" Skill but is its Reviewer: giving "${job.title}" another Reviewer would free `
+      + `${reviewer.name} to take it.`
+    : '');
+}
+
 function checkDay(s: Schedule, day: Day): void {
   if (!Number.isInteger(day) || day < 0 || day >= s.calendar.days.length) throw new Error(`Day ${day} is outside the planning window`);
 }
@@ -187,7 +286,11 @@ function proposeUrgentJob(current: Schedule, job: Job, review: (s: Schedule) => 
 
 // A reflow with touched-only ripple: see planTouched. If that leaves Jobs At-risk, it reassigns them one at a time while
 // that helps (see reassign), and the pull-in fallback re-plans one more Designer at a time (see pullIn).
-function reflow(current: Schedule, next: Schedule, touched: Set<string>, opening: string, settings: PlanningSettings): Proposal {
+// Jobs reviewed while away get Reviewer suggestions whatever their outcome: their Reviewer is on leave.
+function reflow(
+  current: Schedule, next: Schedule, touched: Set<string>, opening: string, settings: PlanningSettings,
+  reviewedWhileAway = new Set<string>(),
+): Proposal {
   const { schedule, pulledIn } = reassign(next, touched, reviewerChanged(current, next), settings);
   const inPlay = new Set([...touched, ...pulledIn.map((x) => x.designerId)]);
   const title = (jobId: string) => `"${schedule.jobs.find((j) => j.id === jobId)!.title}"`;
@@ -197,7 +300,7 @@ function reflow(current: Schedule, next: Schedule, touched: Set<string>, opening
     `${title(id)} moves from ${name(designerOf(next, id))} to ${name(designerOf(schedule, id))}, into ${name(designerOf(schedule, id))}'s free time.`);
   const pullInNotes = pulledIn.map((x) => `${name(x.designerId)}'s own work moves too, to keep ${listOf(x.forJobs.map(title))} on time.`);
   const notes = [opening, ...moveNotes, ...pullInNotes, ...rippleNotes(current, schedule, inPlay)];
-  const p = proposal('reflow', current, schedule, notes, settings, pulledIn);
+  const p = proposal('reflow', current, schedule, notes, settings, pulledIn, reviewedWhileAway);
   // A moved Job's pieces always change, since they land on someone else.
   const changes = p.changes.map((c) =>
     (moved.has(c.jobId) ? { ...c, reassigned: { from: designerOf(next, c.jobId), to: designerOf(schedule, c.jobId) } } : c));
@@ -207,7 +310,7 @@ function reflow(current: Schedule, next: Schedule, touched: Set<string>, opening
 // Reassignment, with the pull-in fallback planned for each move tried: while Jobs are At-risk, give one of them to someone else, if the scope allows it and that leaves fewer
 // Jobs At-risk, or less lateness. The best such move is made each time; ties go to the earlier Job, then the earlier
 // Designer in the team. A candidate has the Job's Skill, isn't its Reviewer, and is within scope of the Job's own
-// Designer's Division. Jobs in progress move only when Critical.
+// Designer's Division. Jobs in progress move only when Critical. Held Jobs never move: they wait for their Designer.
 function reassign(
   next: Schedule, touched: Set<string>, newReviewer: Set<string>, settings: PlanningSettings,
 ): { schedule: Schedule; pulledIn: PulledIn[] } {
@@ -221,10 +324,9 @@ function reassign(
   for (;;) {
     const base = best;
     const atRisk = atRiskJobs(base.schedule);
-    for (const job of base.schedule.jobs.filter((j) => atRisk.has(j.id) && (j.status === 'accepted' || j.critical))) {
-      const home = next.designers.find((d) => d.id === designerOf(next, job.id))!.division;
+    for (const job of base.schedule.jobs.filter((j) => atRisk.has(j.id) && (j.status === 'accepted' || j.critical) && !isHeld(j))) {
       const candidates = next.designers.filter((d) => d.id !== job.designerId && d.id !== job.reviewerId
-        && d.skills.includes(job.skill) && (settings.scope === 'any-division' || d.division === home));
+        && canTake(next, next.jobs.find((j) => j.id === job.id)!, d, settings));
       for (const d of candidates) {
         const jobs = base.schedule.jobs.map((j) => (j.id === job.id ? { ...j, designerId: d.id } : j));
         const tried = planned({ ...next, jobs });
@@ -236,10 +338,18 @@ function reassign(
   }
 }
 
+// Has the Job's Skill, and is within the reassignment scope of the Job's Designer's Division.
+function canTake(s: Schedule, job: Job, d: Designer, settings: PlanningSettings): boolean {
+  const home = s.designers.find((x) => x.id === job.designerId)!.division;
+  return d.skills.includes(job.skill) && (settings.scope === 'any-division' || d.division === home);
+}
+
 interface Score { atRisk: number; lateness: number; pulledIn: number }
 
+// Held Jobs don't count: they wait for their Designer, and their deadlines are being renegotiated. Moving other work
+// isn't worth it just to make them less late.
 function scoreOf(s: Schedule, pulledIn: PulledIn[]): Score {
-  return { atRisk: atRiskJobs(s).size, lateness: latenessOf(s), pulledIn: pulledIn.length };
+  return { atRisk: atRiskJobs(s, { excludeHeld: true }).size, lateness: latenessOf(s), pulledIn: pulledIn.length };
 }
 
 // Fewer Jobs At-risk first, then less lateness, then, when asked, fewer Designers pulled in.
@@ -249,10 +359,10 @@ function beats(a: Score, b: Score, { countPullIns = false } = {}): boolean {
   return countPullIns && a.pulledIn < b.pulledIn;
 }
 
-// Working days past the deadline, summed over the Jobs: the later of production and the QC block. Work that doesn't fit
-// in the planning window counts as finishing the day after it.
+// Working days past the deadline, summed over the Jobs that aren't Held: the later of production and the QC block. Work
+// that doesn't fit in the planning window counts as finishing the day after it.
 function latenessOf(s: Schedule): number {
-  return outcomesOf(s).reduce((t, o) => {
+  return outcomesOf(s).filter((o) => !o.held).reduce((t, o) => {
     const job = s.jobs.find((j) => j.id === o.jobId)!;
     const unplanned = o.reasons.some((r) => r.kind === 'production-unplanned' || r.kind === 'qc-unplanned');
     const finish = unplanned ? s.calendar.days.length : Math.max(o.finish ?? -1, o.qcFinish ?? -1);
@@ -273,6 +383,7 @@ function movedJobs(before: Schedule, after: Schedule): Set<string> {
 // The pull-in fallback: while Jobs are At-risk, re-plan the days of the one more Designer that saves the most of them.
 // Only a Designer holding a piece of an At-risk Job, or its Designer or Reviewer, can save it. Stops when no one does.
 // A Designer receiving a reassigned Job is never pulled in: the Job only gets their free time, and their own work stays.
+// No one is pulled in for a Held Job: it waits for its Designer.
 function pullIn(
   s: Schedule, touched: Set<string>, moved: Set<string>, newReviewer: Set<string>, settings: PlanningSettings,
 ): { allocations: Allocation[]; pulledIn: PulledIn[] } {
@@ -281,7 +392,7 @@ function pullIn(
   const pulledIn: PulledIn[] = [];
   let allocations = planTouched(s, inPlay, moved, newReviewer, settings);
   for (;;) {
-    const atRisk = atRiskJobs({ ...s, allocations });
+    const atRisk = atRiskJobs({ ...s, allocations }, { excludeHeld: true });
     const candidates = new Set<string>();
     for (const job of s.jobs.filter((j) => atRisk.has(j.id))) {
       candidates.add(job.designerId).add(job.reviewerId);
@@ -290,7 +401,7 @@ function pullIn(
     let best: { designerId: string; allocations: Allocation[]; atRisk: Set<string> } | null = null;
     for (const d of s.designers.filter((x) => candidates.has(x.id) && !inPlay.has(x.id) && !receivers.has(x.id))) {
       const tried = planTouched(s, new Set([...inPlay, d.id]), moved, newReviewer, settings);
-      const left = atRiskJobs({ ...s, allocations: tried });
+      const left = atRiskJobs({ ...s, allocations: tried }, { excludeHeld: true });
       if (left.size < (best?.atRisk ?? atRisk).size) best = { designerId: d.id, allocations: tried, atRisk: left };
     }
     if (!best) return { allocations, pulledIn };
@@ -300,8 +411,13 @@ function pullIn(
   }
 }
 
-function atRiskJobs(s: Schedule): Set<string> {
-  return new Set(outcomesOf(s).filter((o) => o.atRisk).map((o) => o.jobId));
+function atRiskJobs(s: Schedule, { excludeHeld = false } = {}): Set<string> {
+  return new Set(outcomesOf(s).filter((o) => o.atRisk && !(excludeHeld && o.held)).map((o) => o.jobId));
+}
+
+// Held while its Designer's return is after the start of the planning window. Once it isn't, the Job resumes.
+function isHeld(job: Job): boolean {
+  return (job.heldUntil ?? 0) > 0;
 }
 
 // Touched-only ripple: only the touched Designers' days are re-planned, and everyone else's allocations stay
@@ -331,15 +447,17 @@ function planTouched(
 
 // Jobs in progress whose production is all planned keep their pieces, unless urgent work may pre-empt them.
 // One only partly planned is planned again, so the rest of it finds a place. So is one with a piece on a day that
-// no longer holds the pieces kept there, such as after an Interruption or a holiday: it is released.
+// no longer holds the pieces kept there, such as after an Interruption or a holiday, or one Held with a piece before its
+// Designer's return: it is released.
 function pinned(s: Schedule, settings: PlanningSettings): { fixed: Set<string>; released: Set<string> } {
   if (settings.preemptInProgress) return { fixed: new Set(), released: new Set() };
   const planned = (job: Job) => total(s.allocations.filter((a) => a.jobId === job.id && a.kind === 'production'));
-  const inProgress = activeJobs(s).filter((j) => j.status === 'wip' && planned(j) >= j.remainingHours - EPS).map((j) => j.id);
-  const pieces = s.allocations.filter((a) => inProgress.includes(a.jobId));
+  const inProgress = activeJobs(s).filter((j) => j.status === 'wip' && planned(j) >= j.remainingHours - EPS);
+  const pieces = s.allocations.filter((a) => inProgress.some((j) => j.id === a.jobId));
   const over = new Set(overbooked(s, pieces).map(({ designerId, day }) => key(designerId, day)));
-  const released = new Set(pieces.filter((a) => over.has(key(a.designerId, a.day))).map((a) => a.jobId));
-  return { fixed: new Set(inProgress.filter((id) => !released.has(id))), released };
+  const beforeReturn = (a: Allocation) => a.day < (inProgress.find((j) => j.id === a.jobId)!.heldUntil ?? 0);
+  const released = new Set(pieces.filter((a) => over.has(key(a.designerId, a.day)) || beforeReturn(a)).map((a) => a.jobId));
+  return { fixed: new Set(inProgress.map((j) => j.id).filter((id) => !released.has(id))), released };
 }
 
 // Released Jobs in progress go first, so that without pre-emption no other work jumps ahead of them.
@@ -389,22 +507,27 @@ function listOf(items: string[]): string {
 // A reflow also suggests new Reviewers, and says what each would do.
 function proposal(
   kind: Proposal['kind'], current: Schedule, next: Schedule, notes: string[], settings: PlanningSettings, pulledIn: PulledIn[] = [],
+  reviewedWhileAway = new Set<string>(),
 ): Proposal {
-  const reviewerSuggestions = kind === 'reflow' ? suggestReviewers(next, pulledIn, settings) : [];
+  const reviewerSuggestions = kind === 'reflow' ? suggestReviewers(next, pulledIn, reviewedWhileAway, settings) : [];
   return {
-    kind, settings, schedule: next, outcomes: outcomesOf(next), changes: changesBetween(current, next), pulledIn, reviewerSuggestions,
+    kind, settings, schedule: next, outcomes: outcomesOf(next), changes: changesBetween(current, next), pulledIn,
+    leaveDecisions: [], reviewerSuggestions,
     notes: [...notes, ...suggestionNotes(next, reviewerSuggestions, pulledIn)],
   };
 }
 
-// A new Reviewer is suggested for Jobs At-risk only because of their QC block, and for Jobs whose QC block is why their
-// Reviewer was pulled in: another Reviewer would leave that Designer's own work alone.
-function suggestReviewers(s: Schedule, pulledIn: PulledIn[], settings: PlanningSettings): ReviewerSuggestion[] {
+// A new Reviewer is suggested for Jobs At-risk only because of their QC block, for Jobs whose QC block is why their
+// Reviewer was pulled in (another Reviewer would leave that Designer's own work alone), and for Jobs reviewed while away,
+// whose Reviewer is on leave when their QC block was due. Held Jobs wait for their Designer, so get none for being late.
+function suggestReviewers(
+  s: Schedule, pulledIn: PulledIn[], reviewedWhileAway: Set<string>, settings: PlanningSettings,
+): ReviewerSuggestion[] {
   const qcOnly = new Set(outcomesOf(s)
-    .filter((o) => o.atRisk && o.reasons.every(isQcReason))
+    .filter((o) => o.atRisk && !o.held && o.reasons.every(isQcReason))
     .map((o) => o.jobId));
   const pushed = reviewersPulledIn(s, pulledIn);
-  return s.jobs.filter((j) => qcOnly.has(j.id) || pushed.has(j.id)).map((job) => suggestReviewer(s, job, settings));
+  return s.jobs.filter((j) => qcOnly.has(j.id) || pushed.has(j.id) || reviewedWhileAway.has(j.id)).map((job) => suggestReviewer(s, job, settings));
 }
 
 // Jobs whose own Reviewer was pulled in for them.
@@ -443,7 +566,8 @@ function suggestionNotes(s: Schedule, suggestions: ReviewerSuggestion[], pulledI
   });
 }
 
-// Every active Job whose pieces or Reviewer differ between the two plans, in the order the next schedule lists them.
+// Every active Job whose pieces, Reviewer, or Critical or Held flags differ between the two plans, in the order the next
+// schedule lists them.
 function changesBetween(current: Schedule, next: Schedule): JobChange[] {
   const changes: JobChange[] = [];
   for (const job of activeJobs(next)) {
@@ -451,11 +575,18 @@ function changesBetween(current: Schedule, next: Schedule): JobChange[] {
     const before = was ? piecesOf(current, job.id) : null;
     const after = piecesOf(next, job.id);
     const reviewer = was && was.reviewerId !== job.reviewerId ? { from: was.reviewerId, to: job.reviewerId } : null;
-    if (before === null || !samePieces(before, after) || reviewer) {
-      changes.push({ jobId: job.id, before, after, ...(reviewer && { reviewer }) });
+    const leave = was ? leaveDecided(was, job) : null;
+    if (before === null || !samePieces(before, after) || reviewer || leave) {
+      changes.push({ jobId: job.id, before, after, ...(reviewer && { reviewer }), ...(leave && { leave }) });
     }
   }
   return changes;
+}
+
+// Whether emergency leave made the Job Held, or Critical.
+function leaveDecided(was: Job, job: Job): LeaveDecisionKind | null {
+  if (isHeld(job) && job.heldUntil !== was.heldUntil) return 'held';
+  return job.critical && !was.critical ? 'critical' : null;
 }
 
 // A Job's pieces: production first, then the QC block, each by day.
@@ -511,10 +642,11 @@ function planAll(s: Schedule, newReviewer: Set<string>, settings: PlanningSettin
     : place(s, used, job, settings)))];
 }
 
-// One Job: production on its Designer as soon as possible, split across days where needed, then its QC block
-// on its Reviewer from the day production finishes. There is no QC block until all of the production fits.
+// One Job: production on its Designer as soon as possible, from their return if it's Held, split across days where
+// needed, then its QC block on its Reviewer from the day production finishes. There is no QC block until all of the
+// production fits.
 function place(s: Schedule, used: Used, job: Job, settings: PlanningSettings): Allocation[] {
-  const production = fill(s, used, job, 'production', 0, settings.step, settings.contiguous);
+  const production = fill(s, used, job, 'production', job.heldUntil ?? 0, settings.step, settings.contiguous);
   return [...production, ...placeQc(s, used, job, production, settings)];
 }
 
@@ -595,6 +727,7 @@ function outcomeOf(s: Schedule, job: Job): JobOutcome {
     qcFinish,
     atRisk: reasons.length > 0,
     reasons,
+    held: isHeld(job),
     pieces: new Set(days).size,
   };
 }

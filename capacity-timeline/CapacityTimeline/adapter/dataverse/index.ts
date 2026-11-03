@@ -41,9 +41,9 @@ export function dataverseAdapter(store: RowStore, window: PlanningWindow, option
       return rowsToSchedule(Object.fromEntries(loaded) as Rows, window);
     },
 
-    // Writes an approved proposal in one commit: the Interruption or holiday it was built for, its new Jobs, the new
-    // Designer or Reviewer of each Job it reassigns or reviews differently, the planned allocations that moved, and the
-    // audit record. Of each changed Job's stored pieces, only those that differ from the proposal are deleted, and only
+    // Writes an approved proposal in one commit: the Interruption, holiday or emergency leave it was built for, its
+    // new Jobs, the new Designer or Reviewer of each Job it reassigns or reviews differently, the Critical or Held
+    // flags emergency leave sets, the planned allocations that moved, and the audit record. Of each changed Job's stored pieces, only those that differ from the proposal are deleted, and only
     // the proposal's new pieces are created. If a changed Job's stored pieces are no longer the ones the proposal started
     // from, someone else has changed the plan since, and nothing is written.
     async confirm(confirmation) {
@@ -60,13 +60,15 @@ export function dataverseAdapter(store: RowStore, window: PlanningWindow, option
           throw new Error(`The plan for "${job.title}" has changed since this proposal was built. Build it again.`);
         }
         if (c.before === null) writes.push({ table: 'obt_job', row: jobRow(job, window, skillId) });
-        else if (c.reassigned || c.reviewer) {
+        else if (c.reassigned || c.reviewer || c.leave) {
           writes.push({
             table: 'obt_job',
             id: job.id,
             update: {
               ...(c.reassigned && { _obt_designer_value: job.designerId }),
               ...(c.reviewer && { _obt_reviewer_value: job.reviewerId }),
+              ...(c.leave === 'critical' && { obt_critical: true, obt_helduntil: null }),
+              ...(c.leave === 'held' && { obt_critical: false, obt_helduntil: dateOfDay(window, job.heldUntil!), obt_renegotiate: true }),
             },
           });
         }
@@ -192,6 +194,9 @@ function rowsToSchedule(rows: Rows, window: PlanningWindow): Schedule {
     deadline: dayOfDate(window, r.obt_deadline),
     status: r.obt_status === JOB_STATUS.workInProgress ? 'wip' : 'accepted',
     ...(r.obt_urgent ? { urgent: true } : {}),
+    ...(r.obt_critical ? { critical: true } : {}),
+    ...(r.obt_helduntil ? { heldUntil: dayOfDate(window, r.obt_helduntil) } : {}),
+    ...(r.obt_renegotiate ? { renegotiate: true } : {}),
   }));
   const loaded = new Set(jobs.map((j) => j.id));
 
@@ -287,6 +292,9 @@ function jobRow(j: Job, window: PlanningWindow, skillId: (name: string) => strin
     obt_status: j.status === 'wip' ? JOB_STATUS.workInProgress : JOB_STATUS.accepted,
     obt_qcblockhours: null,
     obt_urgent: j.urgent ?? false,
+    obt_critical: j.critical ?? false,
+    obt_helduntil: j.heldUntil === undefined ? null : dateOfDay(window, j.heldUntil),
+    obt_renegotiate: j.renegotiate ?? false,
   };
 }
 
@@ -353,10 +361,15 @@ function changeName(change: Change, s: Schedule, window: PlanningWindow): string
       const name = s.designers.find((d) => d.id === change.reviewerId)?.name ?? change.reviewerId;
       return `Reviewer of "${title}": ${name}`;
     }
+    case 'leave': {
+      const name = s.designers.find((d) => d.id === change.designerId)?.name ?? change.designerId;
+      return `Emergency leave: ${name}, ${dateOfDay(window, change.from)} to ${dateOfDay(window, change.to)}`;
+    }
   }
 }
 
-// The rows a change adds besides the plan itself: the Interruption or regional public holiday the Lead logged.
+// The rows a change adds besides the plan itself: the Interruption, regional public holiday or emergency leave
+// the Lead logged.
 // A new Job is written with the plan's changes.
 function changeRows(change: Change, window: PlanningWindow, newId: () => string): RowWrite[] {
   switch (change.type) {
@@ -372,6 +385,16 @@ function changeRows(change: Change, window: PlanningWindow, newId: () => string)
           _obt_designer_value: change.designerId,
           obt_date: dateOfDay(window, change.day),
           obt_hours: change.hours,
+        },
+      }];
+    case 'leave':
+      return [{
+        table: 'obt_leave',
+        row: {
+          obt_leaveid: newId(),
+          _obt_designer_value: change.designerId,
+          obt_startdate: dateOfDay(window, change.from),
+          obt_enddate: dateOfDay(window, change.to),
         },
       }];
     case 'holiday':
