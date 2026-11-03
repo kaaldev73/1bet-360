@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<manifest>
+  <control namespace="Onebet360" constructor="CapacityTimeline" version="0.0.1" display-name-key="Capacity timeline" description-key="Each Designer's working days: Production capacity and the Jobs planned on each day" control-type="virtual">
+    <external-service-usage enabled="false"></external-service-usage>
+    <property name="division" display-name-key="Division" description-key="Show only this Division. Leave empty to show every Division." of-type="SingleLine.Text" usage="input" required="false" />
+    <resources>
+      <code path="index.ts" order="1" />
+      <css path="ui/timeline.css" order="1" />
+      <platform-library name="React" version="16.14.0" />
+    </resources>
+  </control>
+</manifest>
