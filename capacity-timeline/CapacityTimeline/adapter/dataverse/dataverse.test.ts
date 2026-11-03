@@ -5,7 +5,9 @@ import { fixtureAdapter } from '../fixture';
 import { dataverseAdapter, scheduleToRows } from './index';
 import type { PlanningWindow } from './index';
 import { sampleTeamSeed, SAMPLE_WINDOW } from './seed';
-import { ALLOCATION_KIND, JOB_STATUS, PRIORITY, PROPOSAL_DECISION, PROPOSAL_KIND, REASSIGN_SCOPE, SPLIT_STEP } from './schema';
+import {
+  ALLOCATION_KIND, JOB_STATUS, PRIORITY, PROPOSAL_DECISION, PROPOSAL_KIND, QC_SIZE, QC_WHEN, REASSIGN_SCOPE, REWORK, SPLIT_STEP,
+} from './schema';
 import type {
   DesignerRow, JobRow, PlanningSettingsRow, RowCreate, RowDelete, Rows, RowStore, RowWrite, Table, Tables,
 } from './schema';
@@ -56,7 +58,7 @@ const jobRow = (id: string, designer: string, more: Partial<JobRow> = {}): JobRo
   obt_jobid: id, obt_name: `Job ${id}`, _obt_designer_value: designer, _obt_reviewer_value: 'ben',
   _obt_skill_value: 'sk-print', obt_jobtype: null, obt_estimatedhours: 10, obt_remaininghours: 10, obt_qcblockhours: null,
   obt_deadline: '2026-11-05', obt_status: JOB_STATUS.accepted, obt_urgent: false, obt_critical: false, obt_helduntil: null,
-  obt_renegotiate: false, ...more,
+  obt_renegotiate: false, obt_reworkhours: null, obt_reworkfirst: false, ...more,
 });
 
 describe('Dataverse adapter', () => {
@@ -145,7 +147,7 @@ describe('Dataverse adapter', () => {
     expect(s.designers[0].productionCapacity).toBe(7);
   });
 
-  it('loads only Jobs still in production, with their production and QC pieces inside the window', async () => {
+  it('loads only Jobs still to plan or rework, with their pieces inside the window', async () => {
     const piece = (id: string, job: string, date: string, kind: number = ALLOCATION_KIND.production, designer = 'asha') => ({
       obt_plannedallocationid: id, _obt_job_value: job, _obt_designer_value: designer, obt_date: date, obt_hours: 2, obt_kind: kind,
     });
@@ -156,6 +158,8 @@ describe('Dataverse adapter', () => {
         jobRow('accepted', 'asha'),
         jobRow('wip', 'asha', { obt_status: JOB_STATUS.workInProgress }),
         jobRow('in-qc', 'asha', { obt_status: JOB_STATUS.peerReviewQc }),
+        jobRow('lead', 'asha', { obt_status: JOB_STATUS.leadReview, obt_remaininghours: 0 }),
+        jobRow('final', 'asha', { obt_status: JOB_STATUS.finalInspection }),
         jobRow('done', 'asha', { obt_status: JOB_STATUS.completed }),
       ],
       obt_plannedallocation: [
@@ -164,16 +168,58 @@ describe('Dataverse adapter', () => {
         piece('a3', 'wip', '2026-11-09'), // after the window
         piece('a4', 'done', '2026-11-03'),
         piece('a5', 'accepted', '2026-11-04', ALLOCATION_KIND.qc, 'ben'), // the QC block, on the Reviewer
-        piece('a6', 'in-qc', '2026-11-04', ALLOCATION_KIND.qc, 'ben'), // peer review QC Jobs aren't planned yet
+        piece('a6', 'in-qc', '2026-11-04', ALLOCATION_KIND.qc, 'ben'), // the QC block under way, on the Reviewer
+        piece('a7', 'in-qc', '2026-11-03'), // production left over from before peer review QC: it is done
+        piece('a8', 'lead', '2026-11-05', ALLOCATION_KIND.qc, 'ben'), // a QC block left over from before lead review
       ],
     });
 
     const s = await adapterOver(source, window).load();
 
-    expect(s.jobs.map((j) => [j.id, j.status])).toEqual([['accepted', 'accepted'], ['wip', 'wip']]);
-    expect(s.allocations.map((a) => `${a.designerId} ${a.jobId} ${a.kind} d${a.day}`)).toEqual([
-      'asha accepted production d0', 'asha wip production d0', 'ben accepted qc d2',
+    // A Job in peer review QC or lead review has no production left, whatever the row says. Only Rework brings some back.
+    expect(s.jobs.map((j) => [j.id, j.status, j.remainingHours])).toEqual([
+      ['accepted', 'accepted', 10], ['wip', 'wip', 10], ['in-qc', 'peer-qc', 0], ['lead', 'lead-review', 0],
     ]);
+    expect(s.allocations.map((a) => `${a.designerId} ${a.jobId} ${a.kind} d${a.day}`)).toEqual([
+      'asha accepted production d0', 'asha wip production d0', 'ben accepted qc d2', 'ben in-qc qc d2',
+    ]);
+  });
+
+  it('shows a Reviewer\'s QC blocks for Jobs already in peer review QC on their row', async () => {
+    const source = fakeDataverse({
+      obt_designer: [designerRow('asha'), designerRow('ben')],
+      obt_skill: [{ obt_skillid: 'sk-print', obt_name: 'print' }],
+      obt_job: [jobRow('in-qc', 'asha', { obt_status: JOB_STATUS.peerReviewQc, obt_remaininghours: 0, obt_estimatedhours: 20 })],
+      obt_plannedallocation: [{
+        obt_plannedallocationid: 'q1', _obt_job_value: 'in-qc', _obt_designer_value: 'ben', obt_date: '2026-11-02', obt_hours: 3,
+        obt_kind: ALLOCATION_KIND.qc,
+      }],
+    });
+
+    const s = await adapterOver(source, window).load();
+
+    expect(s.allocations).toEqual([{ jobId: 'in-qc', designerId: 'ben', day: 0, hours: 3, kind: 'qc' }]);
+    // Re-planning keeps the QC block under way where it is.
+    expect(proposeReflow(s, { type: 'replan' }, defaultSettings).schedule.allocations).toEqual(s.allocations);
+    expect(proposeReflow(s, { type: 'replan' }, defaultSettings).outcomes).toEqual([
+      { jobId: 'in-qc', designerId: 'asha', finish: null, qcFinish: 0, atRisk: false, reasons: [], held: false, pieces: 0 },
+    ]);
+  });
+
+  it('reads the QC block size the Lead entered, and a Job\'s Rework so far', async () => {
+    const source = fakeDataverse({
+      obt_designer: [designerRow('asha'), designerRow('ben')],
+      obt_skill: [{ obt_skillid: 'sk-print', obt_name: 'print' }],
+      obt_job: [
+        jobRow('J1', 'asha', { obt_qcblockhours: 2.5, obt_reworkhours: 3, obt_reworkfirst: true }),
+        jobRow('J2', 'asha'),
+      ],
+    });
+
+    const [j1, j2] = (await adapterOver(source, window).load()).jobs;
+
+    expect([j1.qcHours, j1.reworkHours, j1.reworkFirst]).toEqual([2.5, 3, true]);
+    expect([j2.qcHours, j2.reworkHours, j2.reworkFirst]).toEqual([undefined, undefined, undefined]);
   });
 
   it('reads dates that come back with a time part as the same day', async () => {
@@ -208,7 +254,8 @@ describe('Dataverse adapter', () => {
     const settingsRow = (more: Partial<PlanningSettingsRow> = {}): PlanningSettingsRow => ({
       obt_planningsettingsid: 'ps1', obt_name: 'Design Capability', obt_priority: PRIORITY['keep-order'],
       obt_preemptinprogress: true, obt_splitstep: SPLIT_STEP.whole, obt_contiguous: true,
-      obt_reassignscope: REASSIGN_SCOPE['any-division'], ...more,
+      obt_reassignscope: REASSIGN_SCOPE['any-division'], obt_qcwhen: QC_WHEN['at-peer-review'],
+      obt_qcsize: QC_SIZE['lead-entered'], obt_rework: REWORK.front, ...more,
     });
 
     it('loads the one Planning settings record for the Design Capability', async () => {
@@ -216,6 +263,7 @@ describe('Dataverse adapter', () => {
 
       expect(await adapter.loadSettings()).toEqual({
         priority: 'keep-order', preemptInProgress: true, step: 1, contiguous: true, scope: 'any-division',
+        qcWhen: 'at-peer-review', qcSize: 'lead-entered', rework: 'front',
       });
     });
 
@@ -223,6 +271,7 @@ describe('Dataverse adapter', () => {
       expect(await adapterOver(fakeDataverse({}), window).loadSettings()).toEqual(defaultSettings);
       const blank = settingsRow({
         obt_priority: null, obt_preemptinprogress: null, obt_splitstep: null, obt_contiguous: null, obt_reassignscope: null,
+        obt_qcwhen: null, obt_qcsize: null, obt_rework: null,
       });
       expect(await adapterOver(fakeDataverse({ obt_planningsettings: [blank] }), window).loadSettings()).toEqual(defaultSettings);
     });
@@ -243,6 +292,20 @@ describe('Dataverse adapter', () => {
       ]).toEqual(['division', 'designer', 'any-division']);
     });
 
+    it('reads every QC timing, QC size and Rework option', async () => {
+      const read = async (more: Partial<PlanningSettingsRow>) =>
+        adapterOver(fakeDataverse({ obt_planningsettings: [settingsRow(more)] }), window).loadSettings();
+
+      expect([(await read({ obt_qcwhen: QC_WHEN['up-front'] })).qcWhen, (await read({ obt_qcwhen: QC_WHEN['at-peer-review'] })).qcWhen])
+        .toEqual(['up-front', 'at-peer-review']);
+      expect([(await read({ obt_qcsize: QC_SIZE.fraction })).qcSize, (await read({ obt_qcsize: QC_SIZE['lead-entered'] })).qcSize])
+        .toEqual(['fraction', 'lead-entered']);
+      expect([
+        (await read({ obt_rework: REWORK.queue })).rework, (await read({ obt_rework: REWORK.front })).rework,
+        (await read({ obt_rework: REWORK.unplanned })).rework,
+      ]).toEqual(['queue', 'front', 'unplanned']);
+    });
+
     it('refuses more than one record, or a choice it does not know, rather than plan with the wrong rules', async () => {
       const two = fakeDataverse({ obt_planningsettings: [settingsRow(), settingsRow({ obt_planningsettingsid: 'ps2' })] });
       await expect(adapterOver(two, window).loadSettings()).rejects.toThrow('There is more than one Planning settings record');
@@ -250,6 +313,12 @@ describe('Dataverse adapter', () => {
       await expect(adapterOver(odd, window).loadSettings()).rejects.toThrow('Planning settings has an unknown priority order');
       const oddScope = fakeDataverse({ obt_planningsettings: [settingsRow({ obt_reassignscope: 7 })] });
       await expect(adapterOver(oddScope, window).loadSettings()).rejects.toThrow('Planning settings has an unknown reassignment scope');
+      const oddQc = fakeDataverse({ obt_planningsettings: [settingsRow({ obt_qcwhen: 7 })] });
+      await expect(adapterOver(oddQc, window).loadSettings()).rejects.toThrow('Planning settings has an unknown QC block timing');
+      const oddSize = fakeDataverse({ obt_planningsettings: [settingsRow({ obt_qcsize: 7 })] });
+      await expect(adapterOver(oddSize, window).loadSettings()).rejects.toThrow('Planning settings has an unknown QC block size');
+      const oddRework = fakeDataverse({ obt_planningsettings: [settingsRow({ obt_rework: 7 })] });
+      await expect(adapterOver(oddRework, window).loadSettings()).rejects.toThrow('Planning settings has an unknown Rework option');
     });
 
     it('saves a Lead\'s settings onto the existing record, in one commit', async () => {
@@ -264,7 +333,8 @@ describe('Dataverse adapter', () => {
         id: 'ps1',
         update: {
           obt_priority: PRIORITY.deadline, obt_preemptinprogress: false, obt_splitstep: SPLIT_STEP.any, obt_contiguous: false,
-          obt_reassignscope: REASSIGN_SCOPE.division,
+          obt_reassignscope: REASSIGN_SCOPE.division, obt_qcwhen: QC_WHEN['up-front'], obt_qcsize: QC_SIZE.fraction,
+          obt_rework: REWORK.queue,
         },
       }]]);
       expect(await adapter.loadSettings()).toEqual(settings);
@@ -273,7 +343,10 @@ describe('Dataverse adapter', () => {
     it('creates the record the first time a Lead saves settings', async () => {
       const store = fakeDataverse({});
       const adapter = dataverseAdapter(store, window, { newId: () => 'new-1' });
-      const settings: PlanningSettings = { priority: 'keep-order', preemptInProgress: false, step: 0.5, contiguous: true, scope: 'designer' };
+      const settings: PlanningSettings = {
+        priority: 'keep-order', preemptInProgress: false, step: 0.5, contiguous: true, scope: 'designer',
+        qcWhen: 'at-peer-review', qcSize: 'lead-entered', rework: 'unplanned',
+      };
 
       await adapter.saveSettings(settings);
 
@@ -282,6 +355,7 @@ describe('Dataverse adapter', () => {
         row: {
           obt_planningsettingsid: 'new-1', obt_name: 'Design Capability', obt_priority: PRIORITY['keep-order'],
           obt_preemptinprogress: false, obt_splitstep: SPLIT_STEP.half, obt_contiguous: true, obt_reassignscope: REASSIGN_SCOPE.designer,
+          obt_qcwhen: QC_WHEN['at-peer-review'], obt_qcsize: QC_SIZE['lead-entered'], obt_rework: REWORK.unplanned,
         },
       }]);
       expect(await adapter.loadSettings()).toEqual(settings);
@@ -317,6 +391,19 @@ describe('Dataverse adapter', () => {
         ...s,
         jobs: s.jobs.map((j) => (j.id === 'J1' ? { ...j, critical: true }
           : j.id === 'J2' ? { ...j, heldUntil: 3, renegotiate: true } : j)),
+      };
+
+      expect(await load(scheduleToRows(changed, SAMPLE_WINDOW), SAMPLE_WINDOW)).toEqual(changed);
+    });
+
+    it('keeps Jobs in peer review QC with their QC blocks, Jobs in lead review, and Rework', async () => {
+      const s = await fixtureAdapter().load();
+      const changed = {
+        ...s,
+        jobs: s.jobs.map((j) => (j.id === 'J2' ? { ...j, status: 'peer-qc' as const, remainingHours: 0 }
+          : j.id === 'J3' ? { ...j, status: 'lead-review' as const, remainingHours: 0 }
+            : j.id === 'J5' ? { ...j, status: 'wip' as const, remainingHours: 2, reworkHours: 2, reworkFirst: true } : j)),
+        allocations: s.allocations.filter((a) => !(a.jobId === 'J2' && a.kind === 'production') && a.jobId !== 'J3'),
       };
 
       expect(await load(scheduleToRows(changed, SAMPLE_WINDOW), SAMPLE_WINDOW)).toEqual(changed);
@@ -511,6 +598,81 @@ describe('Dataverse adapter', () => {
         obt_name: 'Emergency leave: Asha, 2026-11-02 to 2026-11-04',
       });
       expect(byPiece(await adapter.load())).toEqual(byPiece(proposal.schedule));
+    });
+
+    it('approves a Job reaching peer review QC: its status and the pieces that moved, in one commit', async () => {
+      const { store, adapter } = seeded();
+      // The brochure's QC block on Ben is confirmed, and Asha's production pieces for it go.
+      const change: Change = { type: 'peer-review', jobId: 'J2' };
+      const proposal = proposeReflow(await adapter.load(), change, defaultSettings);
+      expect(proposal.kind).toBe('fits');
+
+      await adapter.confirm({ change, proposal });
+
+      expect(store.commits).toHaveLength(1);
+      expect(store.commits[0].filter((w) => w.table === 'obt_job')).toEqual([{
+        table: 'obt_job', id: 'J2',
+        update: { obt_status: JOB_STATUS.peerReviewQc, obt_remaininghours: 0, obt_reworkhours: null, obt_reworkfirst: false },
+      }]);
+      expect(deletes(store.commits[0]).map((w) => w.id)).toEqual(['J2-production-asha-0', 'J2-production-asha-1', 'J2-production-asha-2']);
+      expect(creates(store.commits[0]).find((w) => w.table === 'obt_reflowproposal')!.row).toMatchObject({
+        obt_name: 'Peer review QC: "Brand refresh brochure"',
+      });
+      const loaded = await adapter.load();
+      expect(loaded.jobs.find((j) => j.id === 'J2')).toMatchObject({ status: 'peer-qc', remainingHours: 0 });
+      expect(byPiece(loaded)).toEqual(byPiece(proposal.schedule));
+    });
+
+    it('approves Rework: the Job back in progress with its Rework, and its new pieces, in one commit', async () => {
+      const { store, adapter } = seeded();
+      const inReview: Change = { type: 'peer-review', jobId: 'J5' };
+      await adapter.confirm({ change: inReview, proposal: proposeReflow(await adapter.load(), inReview, defaultSettings) });
+      const change: Change = { type: 'rework', jobId: 'J5', hours: 2 };
+      const settings: PlanningSettings = { ...defaultSettings, rework: 'front' };
+      const proposal = proposeReflow(await adapter.load(), change, settings);
+      expect(proposal.kind).toBe('reflow');
+
+      await adapter.confirm({ change, proposal });
+
+      expect(store.commits).toHaveLength(2);
+      expect(store.commits[1].filter((w) => w.table === 'obt_job')).toEqual([{
+        table: 'obt_job', id: 'J5',
+        update: { obt_status: JOB_STATUS.workInProgress, obt_remaininghours: 2, obt_reworkhours: 2, obt_reworkfirst: true },
+      }]);
+      expect(creates(store.commits[1]).find((w) => w.table === 'obt_reflowproposal')!.row).toMatchObject({
+        obt_name: 'Rework: "Social post set (x6)", 2h',
+      });
+      const loaded = await adapter.load();
+      expect(loaded.jobs.find((j) => j.id === 'J5')).toMatchObject({ status: 'wip', remainingHours: 2, reworkHours: 2, reworkFirst: true });
+      expect(byPiece(loaded)).toEqual(byPiece(proposal.schedule));
+    });
+
+    it('approves Rework on a Job moved to peer review QC outside the timeline, deleting its leftover production', async () => {
+      // A form moved the social posts to peer review QC, so their production rows are still stored. They aren't loaded.
+      const rows = sampleTeamSeed();
+      rows.obt_job = rows.obt_job.map((r) => (r.obt_jobid === 'J5' ? { ...r, obt_status: JOB_STATUS.peerReviewQc } : r));
+      const store = fakeDataverse(rows);
+      let n = 0;
+      const adapter = dataverseAdapter(store, SAMPLE_WINDOW, { newId: () => `new-${++n}` });
+      const change: Change = { type: 'rework', jobId: 'J5', hours: 2 };
+      const proposal = proposeReflow(await adapter.load(), change, defaultSettings);
+
+      await adapter.confirm({ change, proposal });
+
+      expect(deletes(store.commits[0]).map((w) => w.id)).toEqual(expect.arrayContaining(['J5-production-ben-1', 'J5-production-ben-2']));
+      expect(byPiece(await adapter.load())).toEqual(byPiece(proposal.schedule));
+    });
+
+    it('records Rework that isn\'t planned, and leaves the Job and the plan as they are', async () => {
+      const { store, adapter } = seeded();
+      const inReview: Change = { type: 'peer-review', jobId: 'J5' };
+      await adapter.confirm({ change: inReview, proposal: proposeReflow(await adapter.load(), inReview, defaultSettings) });
+      const change: Change = { type: 'rework', jobId: 'J5', hours: 2 };
+      const proposal = proposeReflow(await adapter.load(), change, { ...defaultSettings, rework: 'unplanned' });
+
+      await adapter.confirm({ change, proposal });
+
+      expect(store.commits[1].map((w) => w.table)).toEqual(['obt_reflowproposal']);
     });
 
     it('saves an Interruption that fits: the Interruption and the audit record, in one commit', async () => {

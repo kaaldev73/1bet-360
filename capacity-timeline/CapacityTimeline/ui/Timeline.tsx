@@ -111,6 +111,8 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
               <button type="button" onClick={() => setAdding('interruption')}>Log an Interruption</button>
               <button type="button" onClick={() => setAdding('holiday')}>Add a public holiday</button>
               <button type="button" onClick={() => setAdding('leave')}>Record emergency leave</button>
+              <button type="button" onClick={() => setAdding('peer-review')}>Move a Job to peer review QC</button>
+              <button type="button" onClick={() => setAdding('rework')}>Record a failed review</button>
             </>
           )}
           {!adding && (
@@ -138,6 +140,18 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
       {adding === 'leave' && (
         <LeaveForm schedule={schedule} division={division} onPropose={propose} onCancel={() => setAdding(null)} />
       )}
+      {adding === 'peer-review' && (
+        <PeerReviewForm schedule={schedule} division={division} onPropose={propose} onCancel={() => setAdding(null)} />
+      )}
+      {adding === 'rework' && (
+        <ReworkForm
+          schedule={schedule}
+          division={division}
+          rework={settings.rework}
+          onPropose={propose}
+          onCancel={() => setAdding(null)}
+        />
+      )}
       {adding === 'change-reviewer' && (
         <ReviewerForm
           schedule={pending ? pending.proposal.schedule : schedule}
@@ -163,6 +177,7 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
       {saveError && <div className="ct-message ct-error">{saveError}</div>}
       <TimelineGrid
         schedule={shown}
+        settings={pending && !showCurrent ? pending.proposal.settings : settings}
         division={division}
         proposed={new Set(pending && !showCurrent ? pending.proposal.changes.map((c) => c.jobId) : [])}
       />
@@ -416,6 +431,89 @@ function LeaveForm({ schedule, division, onPropose, onCancel }: ChangeFormProps)
   );
 }
 
+// A Job in production whose Designer has finished it. Its QC block is placed, or confirmed, on its Reviewer.
+function PeerReviewForm({ schedule, division, onPropose, onCancel }: ChangeFormProps): React.ReactElement {
+  const [jobId, setJobId] = React.useState('');
+  const jobs = jobsOf(schedule, division, (j) => j.status === 'accepted' || j.status === 'wip');
+  const valid = jobs.some((j) => j.id === jobId);
+
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (valid) onPropose({ type: 'peer-review', jobId });
+  };
+
+  return (
+    <form className="ct-panel ct-form" onSubmit={submit}>
+      <h3>Move a Job to peer review QC</h3>
+      <label>
+        Job{' '}
+        <select value={jobId} onChange={(e) => setJobId(e.target.value)}>
+          <option value="">Choose…</option>
+          {jobs.map((j) => (
+            <option key={j.id} value={j.id}>
+              {j.title} ({designerName(schedule, j.designerId)}, reviewed by {designerName(schedule, j.reviewerId)})
+            </option>
+          ))}
+        </select>
+      </label>
+      <div className="ct-actions">
+        <button type="submit" disabled={!valid}>Check the plan</button>
+        <button type="button" onClick={onCancel}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
+// A Job that failed peer review QC or lead review, and the Rework hours it needs. It goes back to its Designer, with a
+// new QC block, as the Rework setting says.
+function ReworkForm({ schedule, division, rework, onPropose, onCancel }: ChangeFormProps & { rework: PlanningSettings['rework'] }): React.ReactElement {
+  const [jobId, setJobId] = React.useState('');
+  const [entered, setEntered] = React.useState('');
+  const jobs = jobsOf(schedule, division, (j) => j.status === 'peer-qc' || j.status === 'lead-review');
+  const reworkHours = Number(entered);
+  const valid = jobs.some((j) => j.id === jobId) && reworkHours > 0;
+
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (valid) onPropose({ type: 'rework', jobId, hours: reworkHours });
+  };
+
+  return (
+    <form className="ct-panel ct-form" onSubmit={submit}>
+      <h3>Record a failed review</h3>
+      {jobs.length === 0 && <p>No Job is in peer review QC or lead review.</p>}
+      <label>
+        Job{' '}
+        <select value={jobId} onChange={(e) => setJobId(e.target.value)}>
+          <option value="">Choose…</option>
+          {jobs.map((j) => (
+            <option key={j.id} value={j.id}>
+              {j.title} ({designerName(schedule, j.designerId)}, failed {j.status === 'peer-qc' ? 'peer review QC' : 'lead review'})
+            </option>
+          ))}
+        </select>
+      </label>
+      <label>
+        Rework hours{' '}
+        <input type="number" min={0.5} step={0.5} value={entered} onChange={(e) => setEntered(e.target.value)} />
+      </label>
+      <p>Rework is {SETTING_LABELS.rework[rework].toLowerCase()}, as the Planning settings say.</p>
+      <div className="ct-actions">
+        <button type="submit" disabled={!valid}>Check the plan</button>
+        <button type="button" onClick={onCancel}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
+// Jobs of the Division's Designers that pass the test, or of everyone's when the Division has none.
+function jobsOf(schedule: Schedule, division: string | undefined, test: (job: Job) => boolean): Job[] {
+  const designers = new Map(schedule.designers.map((d) => [d.id, d]));
+  const jobs = schedule.jobs.filter(test);
+  const mine = jobs.filter((j) => !division || designers.get(j.designerId)?.division === division);
+  return mine.length ? mine : jobs;
+}
+
 interface ReviewerFormProps {
   schedule: Schedule; // the pending proposal's, when there is one, so a Job it adds can be chosen
   division?: string;
@@ -429,8 +527,7 @@ interface ReviewerFormProps {
 function ReviewerForm({ schedule, division, alongside, onChange, onCancel }: ReviewerFormProps): React.ReactElement {
   const [jobId, setJobId] = React.useState('');
   const [reviewerId, setReviewerId] = React.useState('');
-  const designers = new Map(schedule.designers.map((d) => [d.id, d]));
-  const jobs = schedule.jobs.filter((j) => j.remainingHours > 0 && (!division || designers.get(j.designerId)?.division === division));
+  const jobs = jobsOf(schedule, division, (j) => j.remainingHours > 0 || j.status === 'peer-qc');
   const job = jobs.find((j) => j.id === jobId);
   const reviewers = job ? schedule.designers.filter((d) => d.skills.includes(job.skill) && d.id !== job.designerId && d.id !== job.reviewerId) : [];
   const valid = !!job && reviewers.some((d) => d.id === reviewerId);
@@ -523,6 +620,28 @@ function SettingsForm({ settings, pending, saving, onSave, onCancel }: SettingsF
           <option value="any-division">{SETTING_LABELS.scope['any-division']}</option>
         </select>
       </label>
+      <label>
+        Plan QC blocks{' '}
+        <select value={draft.qcWhen} onChange={(e) => set({ qcWhen: e.target.value as PlanningSettings['qcWhen'] })}>
+          <option value="up-front">{SETTING_LABELS.qcWhen['up-front']}</option>
+          <option value="at-peer-review">{SETTING_LABELS.qcWhen['at-peer-review']}</option>
+        </select>
+      </label>
+      <label>
+        QC block size{' '}
+        <select value={draft.qcSize} onChange={(e) => set({ qcSize: e.target.value as PlanningSettings['qcSize'] })}>
+          <option value="fraction">{SETTING_LABELS.qcSize.fraction}</option>
+          <option value="lead-entered">{SETTING_LABELS.qcSize['lead-entered']}</option>
+        </select>
+      </label>
+      <label>
+        Rework{' '}
+        <select value={draft.rework} onChange={(e) => set({ rework: e.target.value as PlanningSettings['rework'] })}>
+          <option value="queue">{SETTING_LABELS.rework.queue}</option>
+          <option value="front">{SETTING_LABELS.rework.front}</option>
+          <option value="unplanned">{SETTING_LABELS.rework.unplanned}</option>
+        </select>
+      </label>
       {pending && <p>Saving discards the pending proposal and builds it again with these settings.</p>}
       <div className="ct-actions">
         <button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
@@ -540,9 +659,13 @@ const SETTING_LABELS = {
     designer: 'No one: no reassignment',
     'any-division': 'Others in any Division',
   },
+  qcWhen: { 'up-front': 'Up front, with their Job', 'at-peer-review': 'Only when the Job reaches peer review QC' },
+  qcSize: { fraction: '15% of Estimated hours, rounded up to 0.5h', 'lead-entered': 'Entered by the Lead per Job' },
+  rework: { queue: 'Queued by deadline', front: 'Jumping to the front of the queue', unplanned: 'Not planned' },
 } as const;
 
-// e.g. "earliest deadline first · no pre-emption · half-hour pieces · may skip days · reassign within the Division"
+// e.g. "earliest deadline first · no pre-emption · half-hour pieces · may skip days · reassign within the Division ·
+// QC blocks up front · QC blocks 15% of Estimated hours · Rework queued by deadline"
 function describeSettings(s: PlanningSettings): string {
   return [
     s.priority === 'deadline' ? 'earliest deadline first' : 'current order, urgent Jobs to the front',
@@ -550,6 +673,9 @@ function describeSettings(s: PlanningSettings): string {
     s.step === 0.5 ? 'half-hour pieces' : s.step === 1 ? 'whole-hour pieces' : 'pieces of any size',
     s.contiguous ? 'split Jobs contiguous' : 'split Jobs may skip days',
     s.scope === 'division' ? 'reassign within the Division' : s.scope === 'designer' ? 'no reassignment' : 'reassign to any Division',
+    s.qcWhen === 'up-front' ? 'QC blocks up front' : 'QC blocks at peer review QC',
+    s.qcSize === 'fraction' ? 'QC blocks 15% of Estimated hours' : 'QC blocks sized by the Lead',
+    s.rework === 'queue' ? 'Rework queued by deadline' : s.rework === 'front' ? 'Rework to the front' : 'Rework not planned',
   ].join(' · ');
 }
 
@@ -704,13 +830,14 @@ function describePieces(s: Schedule, pieces: Allocation[]): string {
 
 interface TimelineGridProps {
   schedule: Schedule;
+  settings: PlanningSettings; // the ones the schedule was planned with, which size its QC blocks
   division?: string;
   proposed: Set<string>; // Jobs a pending proposal changes, highlighted
 }
 
-function TimelineGrid({ schedule, division, proposed }: TimelineGridProps): React.ReactElement {
+function TimelineGrid({ schedule, settings, division, proposed }: TimelineGridProps): React.ReactElement {
   const [hoveredJob, setHoveredJob] = React.useState<string | null>(null);
-  const outcomes = new Map(outcomesOf(schedule).map((o) => [o.jobId, o]));
+  const outcomes = new Map(outcomesOf(schedule, settings).map((o) => [o.jobId, o]));
   const usage = utilization(schedule);
   const jobs = new Map(schedule.jobs.map((j) => [j.id, j]));
   const allDivisions = [...new Set(schedule.designers.map((d) => d.division))];
@@ -750,6 +877,7 @@ function TimelineGrid({ schedule, division, proposed }: TimelineGridProps): Reac
                   <DayCell
                     key={iso}
                     schedule={schedule}
+                    settings={settings}
                     designer={d}
                     day={day}
                     jobs={jobs}
@@ -785,6 +913,7 @@ function TimelineGrid({ schedule, division, proposed }: TimelineGridProps): Reac
 
 interface DayCellProps {
   schedule: Schedule;
+  settings: PlanningSettings;
   designer: Designer;
   day: Day;
   jobs: Map<string, Job>;
@@ -794,7 +923,7 @@ interface DayCellProps {
   onHover: (jobId: string | null) => void;
 }
 
-function DayCell({ schedule, designer, day, jobs, outcomes, hoveredJob, proposed, onHover }: DayCellProps): React.ReactElement {
+function DayCell({ schedule, settings, designer, day, jobs, outcomes, hoveredJob, proposed, onHover }: DayCellProps): React.ReactElement {
   const capacity = capacityOf(schedule, designer.id, day);
   const pieces = schedule.allocations.filter((a) => a.designerId === designer.id && a.day === day);
   const planned = pieces.reduce((t, a) => t + a.hours, 0);
@@ -828,7 +957,7 @@ function DayCell({ schedule, designer, day, jobs, outcomes, hoveredJob, proposed
             key={`${a.jobId}-${a.kind}`}
             className={classes.join(' ')}
             style={{ borderLeftColor: jobColour(a.jobId) }}
-            title={pieceTitle(schedule, job, a.kind, outcome, days)}
+            title={pieceTitle(schedule, settings, job, a.kind, outcome, days)}
             onMouseEnter={() => onHover(a.jobId)}
             onMouseLeave={() => onHover(null)}
           >
@@ -854,16 +983,19 @@ function jobDays(s: Schedule, jobId: string, kind: Allocation['kind']): Day[] {
   return [...new Set(days)].sort((a, b) => a - b);
 }
 
-function pieceTitle(s: Schedule, job: Job, kind: Allocation['kind'], outcome: JobOutcome | undefined, days: Day[]): string {
+function pieceTitle(
+  s: Schedule, settings: PlanningSettings, job: Job, kind: Allocation['kind'], outcome: JobOutcome | undefined, days: Day[],
+): string {
   const due = `Due ${dayLabel(s.calendar.days[job.deadline])}`;
+  const rework = job.reworkHours ? ` · ${hours(job.reworkHours)} of Rework` : '';
   const lines = kind === 'qc'
     ? [
-      `QC block for ${job.id}: ${job.title}`,
-      `${designerName(s, job.designerId)}'s Job · ${due} · ${hours(qcBlockHours(job))} of peer QC`,
+      `QC block for ${job.id}: ${job.title}${job.status === 'peer-qc' ? ' (in peer review QC)' : ''}`,
+      `${designerName(s, job.designerId)}'s Job · ${due} · ${hours(qcBlockHours(job, settings))} of peer QC`,
     ]
     : [
       `${job.id}: ${job.title}`,
-      `${due} · ${hours(job.remainingHours)} still to do of ${hours(job.estimatedHours)} estimated`,
+      `${due} · ${hours(job.remainingHours)} still to do of ${hours(job.estimatedHours)} estimated${rework}`,
     ];
   if (days.length > 1) lines.push(`Split across ${days.map((d) => dayLabel(s.calendar.days[d])).join(', ')}`);
   if (outcome?.atRisk) lines.push('At-risk: ' + outcome.reasons.map(reasonText).join('; '));

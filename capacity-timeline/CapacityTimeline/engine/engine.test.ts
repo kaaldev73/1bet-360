@@ -474,7 +474,10 @@ describe('planning settings', () => {
 
     expect(proposeReflow(s, { type: 'replan' }, settings).settings).toEqual(settings);
     expect(urgent(s, job('U1', 'asha', 2, 4), settings).settings).toEqual(settings);
-    expect(defaultSettings).toEqual({ priority: 'deadline', preemptInProgress: false, step: 0.5, contiguous: false, scope: 'division' });
+    expect(defaultSettings).toEqual({
+      priority: 'deadline', preemptInProgress: false, step: 0.5, contiguous: false, scope: 'division',
+      qcWhen: 'up-front', qcSize: 'fraction', rework: 'queue',
+    });
   });
 
   describe('contiguity', () => {
@@ -586,7 +589,7 @@ describe('planning settings', () => {
 
 describe('QC blocks', () => {
   it('are 15% of Estimated hours, rounded up to half an hour', () => {
-    const size = (estimatedHours: number) => qcBlockHours(job('J', 'asha', estimatedHours, 4));
+    const size = (estimatedHours: number) => qcBlockHours(job('J', 'asha', estimatedHours, 4), defaultSettings);
 
     expect([size(10), size(12), size(20), size(2), size(0.5)]).toEqual([1.5, 2, 3, 0.5, 0.5]);
   });
@@ -1036,10 +1039,231 @@ describe('outcomesOf', () => {
       ],
     });
 
-    expect(outcomesOf(s)).toEqual([
+    expect(outcomesOf(s, defaultSettings)).toEqual([
       { jobId: 'J1', designerId: 'asha', finish: 2, qcFinish: 2, atRisk: true, reasons: [{ kind: 'production-late' }, { kind: 'qc-late' }], held: false, pieces: 1 },
       { jobId: 'J2', designerId: 'asha', finish: 3, qcFinish: null, atRisk: true, reasons: [{ kind: 'production-unplanned', hours: 2 }], held: false, pieces: 1 },
       { jobId: 'J3', designerId: 'asha', finish: 0, qcFinish: 1, atRisk: true, reasons: [{ kind: 'qc-unplanned', hours: 0.5 }], held: false, pieces: 1 },
     ]);
+  });
+});
+
+describe('QC block timing and size', () => {
+  const atPeerReview: PlanningSettings = { ...defaultSettings, qcWhen: 'at-peer-review' };
+  const leadEntered: PlanningSettings = { ...defaultSettings, qcSize: 'lead-entered' };
+
+  it('sizes a QC block at 15% of Estimated hours, Rework included, or as the Lead entered it for the Job', () => {
+    const entered = job('J', 'asha', 10, 4, { qcHours: 3 });
+
+    expect(qcBlockHours(entered, defaultSettings)).toBe(1.5);
+    expect(qcBlockHours(entered, leadEntered)).toBe(3);
+    // 15% of 10h estimated plus 4h of Rework is 2.1h, rounded up to 2.5h.
+    expect(qcBlockHours(job('J', 'asha', 10, 4, { reworkHours: 4 }), defaultSettings)).toBe(2.5);
+  });
+
+  it('falls back to 15% for a Job whose QC block size the Lead hasn\'t entered', () => {
+    expect(qcBlockHours(job('J', 'asha', 10, 4), leadEntered)).toBe(1.5);
+  });
+
+  it('plans no QC block before a Job reaches peer review QC, when QC blocks are planned only then', () => {
+    const inQc = job('J', 'asha', 10, 4, { status: 'peer-qc', remainingHours: 0 });
+
+    expect(qcBlockHours(job('J', 'asha', 10, 4), atPeerReview)).toBe(0);
+    expect(qcBlockHours(inQc, atPeerReview)).toBe(1.5);
+  });
+
+  it('plans QC blocks up front with their Job, or only for Jobs already in peer review QC', () => {
+    // J2's production is done: it is in peer review QC, due Wednesday. J1 is still in production.
+    const s = schedule([designer('asha')], [
+      job('J1', 'asha', 7, 4),
+      job('J2', 'asha', 10, 2, { status: 'peer-qc', remainingHours: 0 }),
+    ]);
+
+    const upFront = proposeReflow(s, { type: 'replan' }, defaultSettings);
+    const later = proposeReflow(s, { type: 'replan' }, atPeerReview);
+
+    expect(plan(upFront)).toEqual(['reviewer d0 J2 QC 1.5h', 'asha d0 J1 7h', 'reviewer d0 J1 QC 1.5h']);
+    expect(plan(later)).toEqual(['reviewer d0 J2 QC 1.5h', 'asha d0 J1 7h']);
+    expect(later.outcomes).toEqual([
+      { jobId: 'J1', designerId: 'asha', finish: 0, qcFinish: null, atRisk: false, reasons: [], held: false, pieces: 1 },
+      { jobId: 'J2', designerId: 'asha', finish: null, qcFinish: 0, atRisk: false, reasons: [], held: false, pieces: 0 },
+    ]);
+  });
+});
+
+describe('peer review QC', () => {
+  // Asha's J1, due Friday, takes Monday and Tuesday, and Ben reviews it. Ben's own B1 fills his Monday.
+  const team = (settings: PlanningSettings = defaultSettings, more: Partial<Job> = {}) => proposeReflow(schedule(
+    [designer('asha'), designer('ben'), designer('chitra')],
+    [job('J1', 'asha', 10, 4, { reviewerId: 'ben', ...more }), job('B1', 'ben', 7, 4)],
+  ), { type: 'replan' }, settings).schedule;
+  const peerReview = (s: Schedule, settings: PlanningSettings = defaultSettings, more: Partial<Change> = {}) =>
+    proposeReflow(s, { type: 'peer-review', jobId: 'J1', ...more } as Change, settings);
+  const atPeerReview: PlanningSettings = { ...defaultSettings, qcWhen: 'at-peer-review' };
+
+  it('confirms the QC block planned up front: the Job\'s production is done, and nothing else moves', () => {
+    const before = team();
+    expect(plan({ schedule: before } as Proposal)).toEqual([
+      'ben d0 B1 7h', 'reviewer d0 B1 QC 1.5h', 'asha d0 J1 7h', 'asha d1 J1 3h', 'ben d1 J1 QC 1.5h',
+    ]);
+
+    const p = peerReview(before);
+
+    expect(p.kind).toBe('fits');
+    expect(plan(p)).toEqual(['ben d0 B1 7h', 'reviewer d0 B1 QC 1.5h', 'ben d1 J1 QC 1.5h']);
+    expect(p.schedule.jobs.find((j) => j.id === 'J1')).toMatchObject({ status: 'peer-qc', remainingHours: 0 });
+    expect(p.changes).toEqual([{
+      jobId: 'J1',
+      before: [
+        { jobId: 'J1', designerId: 'asha', day: 0, hours: 7, kind: 'production' },
+        { jobId: 'J1', designerId: 'asha', day: 1, hours: 3, kind: 'production' },
+        { jobId: 'J1', designerId: 'ben', day: 1, hours: 1.5, kind: 'qc' },
+      ],
+      after: [{ jobId: 'J1', designerId: 'ben', day: 1, hours: 1.5, kind: 'qc' }],
+    }]);
+    expect(p.outcomes.find((o) => o.jobId === 'J1')).toMatchObject({ finish: null, qcFinish: 1, atRisk: false });
+    expect(p.notes).toEqual(['"J1" is in peer review QC. Its QC block stays where it was planned on ben, and nothing else moves.']);
+  });
+
+  it('places the QC block into the Reviewer\'s free time when QC blocks are planned only at peer review', () => {
+    const before = team(atPeerReview);
+    expect(plan({ schedule: before } as Proposal)).toEqual(['ben d0 B1 7h', 'asha d0 J1 7h', 'asha d1 J1 3h']);
+
+    const p = peerReview(before, atPeerReview);
+
+    expect(p.kind).toBe('fits');
+    expect(plan(p)).toEqual(['ben d0 B1 7h', 'ben d1 J1 QC 1.5h']);
+    expect(p.notes).toEqual(['"J1" is in peer review QC. Its QC block goes into ben\'s free time, and nothing else moves.']);
+  });
+
+  it('sizes the QC block as the Lead entered it, when that is the setting', () => {
+    const settings: PlanningSettings = { ...atPeerReview, qcSize: 'lead-entered' };
+
+    const p = peerReview(team(settings, { qcHours: 4 }), settings);
+
+    expect(plan(p)).toEqual(['ben d0 B1 7h', 'ben d1 J1 QC 4h']);
+  });
+
+  it('needs a reflow when the QC block doesn\'t fit in the Reviewer\'s free time: the Reviewer\'s day changes at short notice', () => {
+    // J1 is due Tuesday, and Ben is full until Wednesday with B1, which he can move, being due Friday.
+    const before = proposeReflow(schedule(
+      [designer('asha'), designer('ben'), designer('chitra')],
+      [job('J1', 'asha', 10, 1, { reviewerId: 'ben' }), job('B1', 'ben', 14, 4)],
+    ), { type: 'replan' }, atPeerReview).schedule;
+
+    const p = peerReview(before, atPeerReview);
+
+    expect(p.kind).toBe('reflow');
+    expect(plan(p).filter((line) => line.startsWith('ben'))).toEqual([
+      'ben d0 J1 QC 1.5h', 'ben d0 B1 5.5h', 'ben d1 B1 7h', 'ben d2 B1 1.5h',
+    ]);
+    expect(p.outcomes.filter((o) => o.atRisk)).toEqual([]);
+    expect(p.pulledIn).toEqual([{ designerId: 'ben', forJobs: ['J1'] }]);
+    expect(p.reviewerSuggestions).toEqual([{ jobId: 'J1', from: 'ben', to: 'chitra', qcFinish: 0 }]);
+    expect(p.notes[0]).toBe('"J1" is in peer review QC, and its QC block doesn\'t fit into ben\'s free time before its deadline, '
+      + 'so this reflow re-plans asha\'s days. Everyone else\'s own work stays where it is.');
+  });
+
+  it('is refused for a Job the schedule doesn\'t have, or one that isn\'t in production', () => {
+    const s = schedule([designer('asha'), designer('ben')], [
+      job('J1', 'asha', 7, 4, { status: 'peer-qc', remainingHours: 0 }),
+      job('J2', 'asha', 7, 4, { status: 'lead-review', remainingHours: 0 }),
+    ]);
+
+    expect(() => proposeReflow(s, { type: 'peer-review', jobId: 'nope' }, defaultSettings)).toThrow('Unknown Job "nope"');
+    expect(() => proposeReflow(s, { type: 'peer-review', jobId: 'J1' }, defaultSettings)).toThrow('"J1" is already in peer review QC');
+    expect(() => proposeReflow(s, { type: 'peer-review', jobId: 'J2' }, defaultSettings)).toThrow('"J2" is already in lead review');
+  });
+});
+
+describe('Rework', () => {
+  // Asha's W1, in progress, fills Monday and Tuesday. Her J1 is in peer review QC, due Tuesday, and Ben reviews it on
+  // Monday. Ben's own B1, in progress, fills the rest of his Monday and part of Tuesday.
+  const team = () => replan(schedule([designer('asha'), designer('ben')], [
+    job('W1', 'asha', 20, 4, { remainingHours: 14, status: 'wip' }),
+    job('J1', 'asha', 10, 1, { remainingHours: 0, status: 'peer-qc', reviewerId: 'ben' }),
+    job('B1', 'ben', 14, 4, { remainingHours: 7, status: 'wip' }),
+  ])).schedule;
+  const rework = (s: Schedule, rule: PlanningSettings['rework'], hours = 2, jobId = 'J1') =>
+    proposeReflow(s, { type: 'rework', jobId, hours }, { ...defaultSettings, rework: rule });
+
+  it('starts from a plan with J1\'s QC block on Ben and both Jobs in progress planned', () => {
+    expect(plan({ schedule: team() } as Proposal)).toEqual([
+      'ben d0 J1 QC 1.5h',
+      'ben d0 B1 5.5h', 'ben d1 B1 1.5h', 'reviewer d1 B1 QC 2.5h',
+      'asha d0 W1 7h', 'asha d1 W1 7h', 'reviewer d1 W1 QC 3h',
+    ]);
+  });
+
+  it('goes back to work in progress on the same Designer, with a new QC block that counts the Rework', () => {
+    const p = rework(team(), 'queue');
+
+    expect(p.schedule.jobs.find((j) => j.id === 'J1')).toMatchObject({
+      designerId: 'asha', reviewerId: 'ben', status: 'wip', remainingHours: 2, estimatedHours: 10, reworkHours: 2,
+    });
+    // The failed review's QC block goes. The new one is 15% of 10h plus 2h of Rework: 1.8h, rounded up to 2h.
+    expect(plan(p).filter((line) => line.includes('J1'))).toEqual(['asha d2 J1 2h', 'ben d2 J1 QC 2h']);
+  });
+
+  it('queued by deadline, waits behind the Designer\'s Job in progress, and is At-risk', () => {
+    const p = rework(team(), 'queue');
+
+    expect(p.kind).toBe('reflow');
+    expect(plan(p).filter((line) => !line.includes('J1'))).toEqual(plan({ schedule: team() } as Proposal).filter((line) => !line.includes('J1')));
+    expect(p.outcomes.filter((o) => o.atRisk).map((o) => [o.jobId, o.reasons])).toEqual([['J1', [{ kind: 'production-late' }, { kind: 'qc-late' }]]]);
+  });
+
+  it('at the front, goes ahead of the Designer\'s Job in progress, and its QC block ahead of the Reviewer\'s', () => {
+    const p = rework(team(), 'front');
+
+    expect(p.kind).toBe('reflow');
+    expect(plan(p).filter((line) => line.startsWith('asha') || line.startsWith('ben'))).toEqual([
+      'asha d0 J1 2h', 'ben d0 J1 QC 2h',
+      'ben d0 B1 5h', 'ben d1 B1 2h',
+      'asha d0 W1 5h', 'asha d1 W1 7h', 'asha d2 W1 2h',
+    ]);
+    expect(p.outcomes.filter((o) => o.atRisk)).toEqual([]);
+    expect(p.schedule.jobs.find((j) => j.id === 'J1')!.reworkFirst).toBe(true);
+    expect(p.notes[0]).toBe('Rework on "J1" jumps to the front of the queue, so this reflow re-plans asha and ben\'s days. '
+      + 'Everyone else\'s own work stays where it is.');
+  });
+
+  it('not planned, always fits, and nothing moves: the hours only show up in Time entries', () => {
+    const before = team();
+
+    const p = rework(before, 'unplanned');
+
+    expect(p.kind).toBe('fits');
+    expect(p.schedule).toEqual(before);
+    expect(p.changes).toEqual([]);
+    expect(p.notes).toEqual(['Rework on "J1" is not planned: its 2h will only show up in Time entries, eating into slack.']);
+  });
+
+  it('fits into free time after a failed lead review, when the Designer has room before the deadline', () => {
+    const s = replan(schedule([designer('asha'), designer('ben')], [
+      job('J1', 'asha', 7, 1),
+      job('L1', 'asha', 10, 4, { remainingHours: 0, status: 'lead-review', reviewerId: 'ben' }),
+    ])).schedule;
+
+    const p = rework(s, 'queue', 3, 'L1');
+
+    expect(p.kind).toBe('fits');
+    expect(plan(p).filter((line) => line.includes('L1'))).toEqual(['asha d1 L1 3h', 'ben d1 L1 QC 2h']);
+    expect(p.changes.map((c) => [c.jobId, c.before, c.after.length])).toEqual([['L1', [], 2]]);
+    expect(p.notes).toEqual(['Rework on "L1": 3h goes back to asha, with a new QC block on ben. '
+      + 'It fits into free time without moving anything already planned.']);
+  });
+
+  it('is no longer at the front once the Job reaches peer review QC again', () => {
+    const reworked = rework(team(), 'front').schedule;
+
+    const p = proposeReflow(reworked, { type: 'peer-review', jobId: 'J1' }, defaultSettings);
+
+    expect(p.schedule.jobs.find((j) => j.id === 'J1')!.reworkFirst).toBeUndefined();
+  });
+
+  it('is refused for a Job the schedule doesn\'t have, hours that aren\'t positive, or a Job still in production', () => {
+    expect(() => rework(team(), 'queue', 2, 'nope')).toThrow('Unknown Job "nope"');
+    expect(() => rework(team(), 'queue', 0)).toThrow('Rework needs a positive number of hours');
+    expect(() => rework(team(), 'queue', 2, 'W1')).toThrow('"W1" is still in production: only a Job that failed peer review QC or lead review gets Rework');
   });
 });

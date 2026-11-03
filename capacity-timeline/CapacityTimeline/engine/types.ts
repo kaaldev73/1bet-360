@@ -16,7 +16,9 @@ export interface Designer {
   skills: string[];
 }
 
-export type JobStatus = 'accepted' | 'wip';
+// In production: accepted, or in progress. Then peer review QC, where only its QC block is left to plan, then lead
+// review, where nothing is left to plan unless it fails and gets Rework.
+export type JobStatus = 'accepted' | 'wip' | 'peer-qc' | 'lead-review';
 
 export interface Job {
   id: string;
@@ -25,13 +27,16 @@ export interface Job {
   reviewerId: string;
   skill: string;
   estimatedHours: number;
-  remainingHours: number; // production hours still to do
+  remainingHours: number; // production hours still to do; 0 once the Job reaches peer review QC
   deadline: Day; // production and the QC block must be done by the end of this day
   status: JobStatus;
   urgent?: boolean; // added by the Lead as urgent work
   critical?: boolean; // the Lead marked it Critical, so it may be reassigned even in progress
   heldUntil?: Day; // Held during its Designer's emergency leave: nothing is planned before this day, their return
   renegotiate?: boolean; // its deadline is flagged for renegotiation with the Stakeholder
+  qcHours?: number; // the QC block size the Lead entered, used when the QC size setting is "entered by the Lead"
+  reworkHours?: number; // Rework hours from failed reviews so far; they count towards a QC block's 15%
+  reworkFirst?: boolean; // its Rework jumps to the front of the queue, ahead of work in progress
 }
 
 export interface Allocation {
@@ -58,10 +63,14 @@ export interface PlanningSettings {
   step: 0.5 | 1 | 0; // split granularity: half hours, whole hours, or any amount
   contiguous: boolean; // a split Job must be worked on every working day from start to finish, or may skip days
   scope: 'division' | 'designer' | 'any-division'; // who a reflow may reassign a Job to: same Division, no one, or any Division
+  qcWhen: 'up-front' | 'at-peer-review'; // QC blocks planned with their Job, or only once it reaches peer review QC
+  qcSize: 'fraction' | 'lead-entered'; // 15% of Estimated hours rounded up to half an hour, or the Lead's per Job
+  rework: 'queue' | 'front' | 'unplanned'; // Rework queued by deadline, jumping to the front, or not planned
 }
 
 export const defaultSettings: PlanningSettings = {
   priority: 'deadline', preemptInProgress: false, step: 0.5, contiguous: false, scope: 'division',
+  qcWhen: 'up-front', qcSize: 'fraction', rework: 'queue',
 };
 
 // Any change can carry Reviewer changes the Lead makes alongside it. Only those Jobs' QC blocks move for them.
@@ -73,6 +82,8 @@ export type Change = (
   | { type: 'change-reviewer'; jobId: string; reviewerId: string } // the Lead gives a Job another Reviewer
   // A Designer's emergency leave, from and to inclusive. The Lead's decisions override the suggested ones, per Job.
   | { type: 'leave'; designerId: string; from: Day; to: Day; decisions?: Record<string, LeaveDecisionKind> }
+  | { type: 'peer-review'; jobId: string } // a Job in production reaches peer review QC: its production is done
+  | { type: 'rework'; jobId: string; hours: number } // a Job fails peer review QC or lead review, with this much Rework
 ) & { reviewers?: Record<string, string> }; // Job id -> its new Reviewer
 
 // What happens to a Job its Designer's emergency leave affects: Critical Jobs may go to someone else, even in

@@ -31,6 +31,12 @@ export const SPLIT_STEP = { half: 100000000, whole: 100000001, any: 100000002 } 
 
 export const REASSIGN_SCOPE = { division: 100000000, designer: 100000001, 'any-division': 100000002 } as const;
 
+export const QC_WHEN = { 'up-front': 100000000, 'at-peer-review': 100000001 } as const;
+
+export const QC_SIZE = { fraction: 100000000, 'lead-entered': 100000001 } as const;
+
+export const REWORK = { queue: 100000000, front: 100000001, unplanned: 100000002 } as const;
+
 export interface DesignerRow {
   obt_designerid: string;
   obt_name: string;
@@ -61,11 +67,13 @@ export interface JobRow {
   obt_remaininghours: number;
   obt_deadline: string;
   obt_status: number; // JOB_STATUS
-  obt_qcblockhours: number | null; // QC block size the Lead entered; not read until ticket 12's Lead-entered option
+  obt_qcblockhours: number | null; // QC block size the Lead entered, used when QC blocks are sized by the Lead
   obt_urgent: boolean; // added by a Lead as urgent work
   obt_critical: boolean; // the Lead marked it Critical on emergency leave, so it may be reassigned even in progress
   obt_helduntil: string | null; // Held on emergency leave: nothing is planned before this date, the Designer's return
   obt_renegotiate: boolean; // its deadline is flagged for renegotiation with the Stakeholder
+  obt_reworkhours: number | null; // Rework hours from failed reviews so far; blank is none
+  obt_reworkfirst: boolean; // its Rework jumps to the front of the queue
 }
 
 export interface PlannedAllocationRow {
@@ -122,6 +130,9 @@ export interface PlanningSettingsRow {
   obt_splitstep: number | null; // SPLIT_STEP; blank is half hours
   obt_contiguous: boolean | null; // blank is no: split Jobs may skip days
   obt_reassignscope: number | null; // REASSIGN_SCOPE; blank is the same Division
+  obt_qcwhen: number | null; // QC_WHEN; blank is up front
+  obt_qcsize: number | null; // QC_SIZE; blank is 15% of Estimated hours
+  obt_rework: number | null; // REWORK; blank is queued by deadline
 }
 
 export interface Tables {
@@ -153,7 +164,7 @@ export const COLUMNS: { [T in Table]: (keyof Tables[T])[] } = {
   obt_job: [
     'obt_jobid', 'obt_name', '_obt_designer_value', '_obt_reviewer_value', '_obt_skill_value', 'obt_jobtype',
     'obt_estimatedhours', 'obt_remaininghours', 'obt_deadline', 'obt_status', 'obt_qcblockhours', 'obt_urgent',
-    'obt_critical', 'obt_helduntil', 'obt_renegotiate',
+    'obt_critical', 'obt_helduntil', 'obt_renegotiate', 'obt_reworkhours', 'obt_reworkfirst',
   ],
   obt_plannedallocation: [
     'obt_plannedallocationid', '_obt_job_value', '_obt_designer_value', 'obt_date', 'obt_hours', 'obt_kind',
@@ -163,7 +174,7 @@ export const COLUMNS: { [T in Table]: (keyof Tables[T])[] } = {
   obt_interruption: ['obt_interruptionid', '_obt_designer_value', 'obt_date', 'obt_hours'],
   obt_planningsettings: [
     'obt_planningsettingsid', 'obt_name', 'obt_priority', 'obt_preemptinprogress', 'obt_splitstep', 'obt_contiguous',
-    'obt_reassignscope',
+    'obt_reassignscope', 'obt_qcwhen', 'obt_qcsize', 'obt_rework',
   ],
 };
 
@@ -187,13 +198,16 @@ export interface RowDelete {
   id: string;
 }
 // Saving Planning settings changes the existing record's columns. Approving a reassignment changes a Job's Designer,
-// approving a Reviewer change its Reviewer, and approving emergency leave its Critical or Held flags.
+// approving a Reviewer change its Reviewer, approving emergency leave its Critical or Held flags, and approving peer
+// review QC or Rework its status, remaining hours and Rework.
 export type RowUpdate =
   | { table: 'obt_planningsettings'; id: string; update: Partial<PlanningSettingsRow> }
   | {
     table: 'obt_job';
     id: string;
-    update: Partial<Pick<JobRow, '_obt_designer_value' | '_obt_reviewer_value' | 'obt_critical' | 'obt_helduntil' | 'obt_renegotiate'>>;
+    update: Partial<Pick<JobRow,
+      | '_obt_designer_value' | '_obt_reviewer_value' | 'obt_critical' | 'obt_helduntil' | 'obt_renegotiate'
+      | 'obt_status' | 'obt_remaininghours' | 'obt_reworkhours' | 'obt_reworkfirst'>>;
   };
 export type RowWrite = RowCreate | RowDelete | RowUpdate;
 

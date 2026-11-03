@@ -544,6 +544,98 @@ describe('planning settings on the sample team', () => {
 
 // The prototype's walkthrough "interruption", and a regional public holiday, on the team as planned before anything
 // changes. Both take capacity away, so only the Designers who lose it are re-planned.
+// The prototype's walkthroughs "qc" (Q4) and "rework" (Q6), with touched-only ripple.
+describe('peer review QC and Rework on the sample team', () => {
+  const atPeerReview: PlanningSettings = { ...defaultSettings, qcWhen: 'at-peer-review' };
+  const planned = (settings: PlanningSettings = defaultSettings) => replan(sampleTeam(), settings).schedule;
+  const moves = (p: Proposal) => p.changes.map((c) => c.jobId);
+  const qcOf = (p: Proposal, jobId: string) => p.schedule.allocations
+    .filter((a) => a.jobId === jobId && a.kind === 'qc')
+    .map((a) => `${a.designerId} d${a.day} ${a.hours}h`);
+  const peerReview = (s: Schedule, jobId: string, settings: PlanningSettings = defaultSettings) =>
+    proposeReflow(s, { type: 'peer-review', jobId }, settings);
+
+  it('Q4, up front: the brochure reaching peer review QC confirms Ben\'s QC block, and nothing else moves', () => {
+    const p = peerReview(planned(), 'J2');
+
+    expect(p.kind).toBe('fits');
+    expect(moves(p)).toEqual(['J2']);
+    expect(qcOf(p, 'J2')).toEqual(['ben d2 2h']);
+  });
+
+  it('Q4, only at peer review: Ben looks free until the brochure arrives, then his day changes at short notice', () => {
+    const before = planned(atPeerReview);
+    expect(before.allocations.filter((a) => a.kind === 'qc')).toEqual([]);
+
+    const p = peerReview(before, 'J2', atPeerReview);
+
+    expect(p.kind).toBe('reflow');
+    expect(qcOf(p, 'J2')).toEqual(['ben d2 2h']);
+    expect(planOf(p, 'ben').filter((line) => line.startsWith('d2') || line.startsWith('d3'))).toEqual([
+      'd2 J5 1h', 'd2 J2 QC 2h', 'd2 J6 4h', 'd3 J6 6h', 'd3 J18 1h',
+    ]);
+    // Asha's production is done, so her next Jobs move up into the brochure's days.
+    expect(moves(p)).toEqual(['J2', 'J3', 'J6', 'J17', 'J18']);
+    expect(p.pulledIn).toEqual([{ designerId: 'ben', forJobs: ['J2'] }]);
+    expect(p.reviewerSuggestions).toEqual([{ jobId: 'J2', from: 'ben', to: 'farah', qcFinish: 1 }]);
+    expect(p.outcomes.filter((o) => o.atRisk)).toEqual([]);
+  });
+
+  it('Q4, sized by the Lead: the brochure\'s 1.5h QC block moves Ben\'s own work less', () => {
+    const settings: PlanningSettings = { ...atPeerReview, qcSize: 'lead-entered' };
+
+    const p = peerReview(planned(settings), 'J2', settings);
+
+    expect(qcOf(p, 'J2')).toEqual(['ben d2 1.5h']);
+    expect(planOf(p, 'ben').filter((line) => line.startsWith('d2') || line.startsWith('d3'))).toEqual([
+      'd2 J5 1h', 'd2 J2 QC 1.5h', 'd2 J6 4.5h', 'd3 J6 5.5h', 'd3 J18 1.5h',
+    ]);
+  });
+
+  describe('Q6: Ben\'s social post set fails peer review QC with 2h of Rework', () => {
+    const inReview = () => peerReview(planned(), 'J5').schedule;
+    const rework = (rule: PlanningSettings['rework']) =>
+      proposeReflow(inReview(), { type: 'rework', jobId: 'J5', hours: 2 }, { ...defaultSettings, rework: rule });
+
+    it('reaching peer review QC fits: Asha\'s QC block for it stays on Wednesday', () => {
+      const p = peerReview(planned(), 'J5');
+
+      expect(p.kind).toBe('fits');
+      expect(qcOf(p, 'J5')).toEqual(['asha d2 1h']);
+    });
+
+    it('queued by deadline: the Rework waits behind Ben\'s teaser in progress, and Asha is pulled in to review it on time', () => {
+      const p = rework('queue');
+
+      expect(p.kind).toBe('reflow');
+      expect(planOf(p, 'ben').slice(0, 4)).toEqual(['d0 J4 7h', 'd1 J4 2h', 'd1 J5 2h', 'd1 J8 QC 1h']);
+      expect(qcOf(p, 'J5')).toEqual(['asha d1 1.5h']);
+      expect(moves(p)).toEqual(['J2', 'J3', 'J5', 'J6', 'J8', 'J17', 'J18']);
+      expect(p.pulledIn).toEqual([{ designerId: 'asha', forJobs: ['J5'] }]);
+      expect(p.outcomes.filter((o) => o.atRisk)).toEqual([]);
+    });
+
+    it('at the front: the Rework pre-empts Ben\'s teaser, and its QC block pre-empts Asha\'s investor deck in progress', () => {
+      const p = rework('front');
+
+      expect(planOf(p, 'ben').slice(0, 2)).toEqual(['d0 J5 2h', 'd0 J4 5h']);
+      expect(planOf(p, 'asha').filter((line) => line.startsWith('d0'))).toEqual(['d0 J5 QC 1.5h', 'd0 J1 5.5h']);
+      expect(planOf(p, 'asha').filter((line) => line.includes(' J1 '))).toEqual(['d0 J1 5.5h', 'd1 J1 0.5h']);
+      expect(moves(p)).toEqual(['J1', 'J2', 'J3', 'J4', 'J5', 'J6', 'J8', 'J17', 'J18']);
+      expect(p.pulledIn).toEqual([{ designerId: 'chitra', forJobs: ['J1'] }]);
+      expect(p.outcomes.filter((o) => o.atRisk)).toEqual([]);
+    });
+
+    it('not planned: it always fits and nothing moves, which hides the cost', () => {
+      const p = rework('unplanned');
+
+      expect(p.kind).toBe('fits');
+      expect(p.changes).toEqual([]);
+      expect(p.notes).toEqual(['Rework on "Social post set (x6)" is not planned: its 2h will only show up in Time entries, eating into slack.']);
+    });
+  });
+});
+
 describe('less capacity on the sample team', () => {
   const current = () => replan(sampleTeam()).schedule;
   const benInterrupted = (settings: PlanningSettings = defaultSettings) =>
@@ -718,6 +810,72 @@ describe('planning invariants: emergency leave on the sample team', () => {
   });
 });
 
+describe('planning invariants: peer review QC and Rework on the sample team', () => {
+  // Jobs reach peer review QC, then some fail it. Each step is approved before the next.
+  const steps: [string, Change][] = [
+    ['the brochure reaches peer review QC', { type: 'peer-review', jobId: 'J2' }],
+    ['the social posts reach peer review QC', { type: 'peer-review', jobId: 'J5' }],
+    ['the teaser in progress reaches peer review QC', { type: 'peer-review', jobId: 'J4' }],
+    ['the brochure fails with 3h of Rework', { type: 'rework', jobId: 'J2', hours: 3 }],
+    ['the social posts fail with 2h of Rework', { type: 'rework', jobId: 'J5', hours: 2 }],
+    ['the reworked brochure reaches peer review QC again', { type: 'peer-review', jobId: 'J2' }],
+  ];
+  const qcCases: [string, PlanningSettings][] = [
+    ...settingsCases,
+    ['QC blocks at peer review, sized by the Lead, Rework at the front', {
+      ...defaultSettings, qcWhen: 'at-peer-review', qcSize: 'lead-entered', rework: 'front',
+    }],
+    ['keep-order, contiguous, Rework not planned', { ...defaultSettings, priority: 'keep-order', contiguous: true, rework: 'unplanned' }],
+  ];
+  describe.each(qcCases)('%s', (_label, settings) => {
+    let current = replan(sampleTeam(), settings).schedule;
+
+    it.each(steps)('%s', (_, change) => {
+      const label = `${change.type} ${'jobId' in change ? change.jobId : ''}`;
+      // Rework that isn't planned leaves the Job in peer review QC, so it can't reach it again.
+      if (change.type === 'peer-review' && current.jobs.find((j) => j.id === change.jobId)!.status === 'peer-qc') {
+        expect(settings.rework, label).toBe('unplanned');
+        expect(() => proposeReflow(current, change, settings), label).toThrow('is already in peer review QC');
+        return;
+      }
+      const p = proposeReflow(current, change, settings);
+      const after = p.schedule;
+      expectWorkableMoves(current, p, settings, label);
+      expectWorkableSuggestions(p, label);
+
+      expect(after.jobs.map((j) => [j.id, j.deadline, j.designerId])).toEqual(current.jobs.map((j) => [j.id, j.deadline, j.designerId]));
+      for (const a of after.allocations) {
+        const k = `${a.designerId} d${a.day}`;
+        const hours = after.allocations.filter((x) => x.designerId === a.designerId && x.day === a.day).reduce((t, x) => t + x.hours, 0);
+        expect(hours, k).toBeLessThanOrEqual(rawCapacity(after, a.designerId, a.day) + 1e-9);
+      }
+      for (const job of after.jobs) {
+        const mine = after.allocations.filter((a) => a.jobId === job.id);
+        const production = mine.filter((a) => a.kind === 'production');
+        const finish = Math.max(...production.map((a) => a.day));
+        // A Job in peer review QC has no production left to plan.
+        if (job.status === 'peer-qc') expect(production, job.id).toEqual([]);
+        for (const a of mine.filter((x) => x.kind === 'qc')) expect([a.designerId, a.day >= finish], job.id).toEqual([job.reviewerId, true]);
+        const qc = mine.filter((a) => a.kind === 'qc').reduce((t, a) => t + a.hours, 0);
+        expect(qc, job.id).toBeLessThanOrEqual(qcBlockHours(job, settings) + 1e-9);
+      }
+      if (settings.contiguous) expectContiguous(after, label);
+      // Only the Job's Designer is touched, and its Reviewer when Rework goes to the front. Everyone else, unless
+      // pulled in, keeps their own work and the QC blocks they do for it.
+      const job = current.jobs.find((j) => j.id === ('jobId' in change ? change.jobId : ''))!;
+      const touched = new Set([
+        job.designerId, ...p.pulledIn.map((x) => x.designerId),
+        ...(change.type === 'rework' && settings.rework === 'front' ? [job.reviewerId] : []),
+      ]);
+      const designerOf = new Map(current.jobs.map((j) => [j.id, j.designerId]));
+      const frozen = (s: Schedule) => s.allocations.filter((a) =>
+        a.jobId !== job.id && !touched.has(a.designerId) && !touched.has(designerOf.get(a.jobId)!));
+      expect(frozen(after), label).toEqual(frozen(current));
+      current = after;
+    });
+  });
+});
+
 // Each variant of the team, under each split granularity and contiguity, must keep the planning rules.
 const variants: [string, () => Schedule][] = [
   ['as given', sampleTeam],
@@ -815,7 +973,7 @@ describe.each(variants)('planning invariants: sample team %s', (_, team) => {
           expect(a.designerId, `${job.id} QC`).toBe(job.reviewerId);
           expect(a.day, `${job.id} QC`).toBeGreaterThanOrEqual(finish);
         }
-        expect(qc.reduce((t, a) => t + a.hours, 0)).toBeLessThanOrEqual(qcBlockHours(job) + 1e-9);
+        expect(qc.reduce((t, a) => t + a.hours, 0)).toBeLessThanOrEqual(qcBlockHours(job, settings) + 1e-9);
       }
     });
   });
