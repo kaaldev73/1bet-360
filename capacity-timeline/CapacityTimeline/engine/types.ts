@@ -62,11 +62,14 @@ export const defaultSettings: PlanningSettings = {
   priority: 'deadline', preemptInProgress: false, step: 0.5, contiguous: false, scope: 'division',
 };
 
-export type Change =
+// Any change can carry Reviewer changes the Lead makes alongside it. Only those Jobs' QC blocks move for them.
+export type Change = (
   | { type: 'replan' } // plan every active Job from scratch
   | { type: 'urgent-job'; job: Job } // a new Job the Lead adds as urgent
   | { type: 'interruption'; designerId: string; day: Day; hours: number } // time a Designer lost on a day
-  | { type: 'holiday'; office: string; day: Day }; // a regional public holiday for every Designer in an office
+  | { type: 'holiday'; office: string; day: Day } // a regional public holiday for every Designer in an office
+  | { type: 'change-reviewer'; jobId: string; reviewerId: string } // the Lead gives a Job another Reviewer
+) & { reviewers?: Record<string, string> }; // Job id -> its new Reviewer
 
 export type AtRiskReason =
   | { kind: 'production-late' } // production finishes after the deadline
@@ -90,6 +93,15 @@ export interface JobChange {
   before: Allocation[] | null; // null for a Job the change adds
   after: Allocation[];
   reassigned?: { from: string; to: string }; // Designers, when the proposal gives the Job to someone else
+  reviewer?: { from: string; to: string }; // when the Lead changed the Job's Reviewer
+}
+
+// A new Reviewer the proposal suggests for a Job whose QC block is late, or forced its Reviewer's own work to move.
+export interface ReviewerSuggestion {
+  jobId: string;
+  from: string;
+  to: string | null; // null when no one with the Skill can fit the QC block in free time before the deadline
+  qcFinish: Day | null; // the day the QC block would finish with the suggested Reviewer
 }
 
 // A Designer the change didn't land on, whose days a reflow re-planned to keep these Jobs from being At-risk.
@@ -105,5 +117,6 @@ export interface Proposal {
   outcomes: JobOutcome[];
   changes: JobChange[];
   pulledIn: PulledIn[]; // in the order they were pulled in
+  reviewerSuggestions: ReviewerSuggestion[]; // reflows only
   notes: string[]; // plain-English explanations for the Lead
 }

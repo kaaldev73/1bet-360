@@ -180,10 +180,11 @@ export interface RowDelete {
   table: 'obt_plannedallocation';
   id: string;
 }
-// Saving Planning settings changes the existing record's columns. Approving a reassignment changes a Job's Designer.
+// Saving Planning settings changes the existing record's columns. Approving a reassignment changes a Job's Designer,
+// and approving a Reviewer change its Reviewer.
 export type RowUpdate =
   | { table: 'obt_planningsettings'; id: string; update: Partial<PlanningSettingsRow> }
-  | { table: 'obt_job'; id: string; update: Pick<JobRow, '_obt_designer_value'> };
+  | { table: 'obt_job'; id: string; update: Partial<Pick<JobRow, '_obt_designer_value' | '_obt_reviewer_value'>> };
 export type RowWrite = RowCreate | RowDelete | RowUpdate;
 
 // How each written table's lookups are sent: `_<column>_value` becomes `<navigation property>@odata.bind`

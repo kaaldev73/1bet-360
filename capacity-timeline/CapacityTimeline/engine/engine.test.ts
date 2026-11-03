@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { capacityOf, defaultSettings, outcomesOf, proposeReflow, qcBlockHours, utilization } from './index';
-import type { Designer, Job, PlanningSettings, Proposal, Schedule } from './index';
+import type { Change, Designer, Job, PlanningSettings, Proposal, Schedule } from './index';
 
 const designer = (id: string, more: Partial<Designer> = {}): Designer => ({
   id, name: id, division: 'Global', office: 'North', productionCapacity: 7, skills: ['print'], ...more,
@@ -167,6 +167,7 @@ describe('an urgent Job', () => {
         + 'Everyone else\'s own work stays where it is.',
       'ben\'s own work moves too, to keep "Rush" on time.',
       'reviewer\'s own work doesn\'t move. The QC block for "B1" goes into reviewer\'s free time.',
+      'reviewer could review "Rush" instead of ben, which would leave ben\'s own work where it is.',
     ]);
   });
 
@@ -641,6 +642,159 @@ describe('QC blocks', () => {
     );
 
     expect(plan(replan(s)).filter((line) => line.includes('J1 QC'))).toEqual(['ben d0 J1 QC 1h', 'ben d1 J1 QC 2h']);
+  });
+});
+
+describe('changing the Reviewer', () => {
+  // Asha's two Jobs fill Monday and Tuesday, both reviewed by Ben. Chitra is free all week.
+  const team = () => schedule(
+    [designer('asha'), designer('ben'), designer('chitra')],
+    [job('J1', 'asha', 7, 1, { reviewerId: 'ben' }), job('J2', 'asha', 7, 4, { reviewerId: 'ben' })],
+  );
+  const current = () => replan(team()).schedule;
+
+  it('fits on its own when the QC block goes into the new Reviewer\'s free time: only that Job\'s QC block moves', () => {
+    const p = proposeReflow(current(), { type: 'change-reviewer', jobId: 'J1', reviewerId: 'chitra' }, defaultSettings);
+
+    expect(p.kind).toBe('fits');
+    expect(plan(p)).toEqual([
+      'asha d0 J1 7h', 'asha d1 J2 7h', 'ben d1 J2 QC 1.5h', 'chitra d0 J1 QC 1.5h',
+    ]);
+    expect(p.schedule.jobs.find((j) => j.id === 'J1')!.reviewerId).toBe('chitra');
+    expect(p.changes.map((c) => [c.jobId, c.reviewer])).toEqual([['J1', { from: 'ben', to: 'chitra' }]]);
+    expect(p.reviewerSuggestions).toEqual([]);
+    expect(p.notes).toEqual([
+      'chitra reviews "J1" instead of ben. Its QC block goes into chitra\'s free time, and nothing else moves.',
+    ]);
+  });
+
+  it('goes alongside another change: the urgent Job is planned, and only the named Job\'s QC block moves', () => {
+    const urgentJob = job('U1', 'ben', 7, 4, { title: 'Rush', reviewerId: 'asha' });
+
+    const p = proposeReflow(current(), { type: 'urgent-job', job: urgentJob, reviewers: { J2: 'chitra' } }, defaultSettings);
+
+    expect(p.kind).toBe('fits');
+    // J2's QC block leaves Ben's Tuesday first, so the urgent Job can use it.
+    expect(plan(p)).toEqual([
+      'asha d0 J1 7h', 'ben d0 J1 QC 1.5h', 'asha d1 J2 7h',
+      'chitra d1 J2 QC 1.5h', 'ben d0 U1 5.5h', 'ben d1 U1 1.5h', 'asha d2 U1 QC 1.5h',
+    ]);
+    expect(p.changes.map((c) => [c.jobId, c.reviewer])).toEqual([['J2', { from: 'ben', to: 'chitra' }], ['U1', undefined]]);
+  });
+
+  it('can name the urgent Job the change adds', () => {
+    const urgentJob = job('U1', 'ben', 7, 4, { title: 'Rush', reviewerId: 'asha' });
+
+    const p = proposeReflow(current(), { type: 'urgent-job', job: urgentJob, reviewers: { U1: 'chitra' } }, defaultSettings);
+
+    expect(p.schedule.jobs.find((j) => j.id === 'U1')!.reviewerId).toBe('chitra');
+    expect(plan(p)).toContain('chitra d1 U1 QC 1.5h');
+  });
+
+  it('needs a reflow when the QC block doesn\'t fit into the new Reviewer\'s free time before the deadline', () => {
+    // Chitra's own Job fills her week up to Friday afternoon, so J1's QC block, due Tuesday, only fits on time once
+    // her days are re-planned with it first.
+    const s = current();
+    const busy: Schedule = replan({ ...s, jobs: [...s.jobs, job('C1', 'chitra', 33, 4, { reviewerId: 'ben' })] }).schedule;
+
+    const p = proposeReflow(busy, { type: 'change-reviewer', jobId: 'J1', reviewerId: 'chitra' }, defaultSettings);
+
+    expect(p.kind).toBe('reflow');
+    expect(p.notes[0]).toBe('"J1"\'s QC block doesn\'t fit into chitra\'s free time before its deadline, so this reflow '
+      + 'finds it a place. Everyone else\'s own work stays where it is.');
+    expect(plan(p).filter((line) => line.includes('J1 QC'))).toEqual(['chitra d0 J1 QC 1.5h']);
+    expect(p.pulledIn).toEqual([{ designerId: 'chitra', forJobs: ['J1'] }]);
+  });
+
+  it('is refused for a Job or Designer the schedule doesn\'t have, the Job\'s own Designer, or someone without its Skill', () => {
+    const s = current();
+    const withDana: Schedule = { ...s, designers: [...s.designers, designer('dana', { skills: ['motion'] })] };
+    const change = (jobId: string, reviewerId: string) =>
+      () => proposeReflow(withDana, { type: 'change-reviewer', jobId, reviewerId }, defaultSettings);
+
+    expect(change('J9', 'chitra')).toThrow('Unknown Job "J9"');
+    expect(change('J1', 'zoe')).toThrow('Unknown Designer "zoe"');
+    expect(change('J1', 'asha')).toThrow('asha can\'t review "J1": it\'s their own Job');
+    expect(change('J1', 'dana')).toThrow('dana can\'t review "J1": they don\'t have the "print" Skill');
+  });
+});
+
+describe('Reviewer suggestions', () => {
+  // Ben's own Job, due first, fills his Monday, so his QC block on Asha's J1 is a day late.
+  const late = (more: Designer[]) => schedule(
+    [designer('asha'), designer('ben'), ...more],
+    [job('B1', 'ben', 7, 0), job('J1', 'asha', 7, 0, { reviewerId: 'ben' })],
+  );
+  const suggestions = (p: Proposal) => p.reviewerSuggestions;
+
+  it('suggests someone with the Skill who can fit the QC block in free time before the deadline', () => {
+    const p = replan(late([designer('chitra')]));
+
+    expect(suggestions(p)).toEqual([{ jobId: 'J1', from: 'ben', to: 'chitra', qcFinish: 0 }]);
+  });
+
+  it('prefers the Designer\'s own Division, then the earliest finish, and never suggests the Job\'s Designer', () => {
+    // Dana in M&A comes first in the team, but Chitra is in Asha's Division.
+    const p = replan(late([designer('dana', { division: 'M&A' }), designer('chitra')]));
+
+    expect(suggestions(p).map((x) => x.to)).toEqual(['chitra']);
+  });
+
+  it('looks outside the Division when no one in it can review in time', () => {
+    // Chitra lacks the Skill, so it goes to Dana in M&A, who comes before the default "reviewer" in the team.
+    const p = replan(late([designer('chitra', { skills: ['motion'] }), designer('dana', { division: 'M&A' })]));
+
+    expect(suggestions(p).map((x) => x.to)).toEqual(['dana']);
+  });
+
+  it('says so when no one can take the QC block in time', () => {
+    // Chitra, the only other Designer, lacks the Skill.
+    const p = replan(schedule(
+      [designer('asha'), designer('ben'), designer('chitra', { skills: ['motion'] })],
+      [job('B1', 'ben', 7, 0, { reviewerId: 'chitra' }), job('J1', 'asha', 7, 0, { reviewerId: 'ben' })],
+    ));
+
+    expect(suggestions(p)).toEqual([{ jobId: 'J1', from: 'ben', to: null, qcFinish: null }]);
+    expect(p.notes).toContain('No one with the "print" Skill can fit the QC block for "J1" in their free time before its deadline.');
+  });
+
+  it('suggests nothing for a Job that is late in production, which a new Reviewer can\'t fix', () => {
+    const p = replan(schedule([designer('asha'), designer('chitra')], [job('J1', 'asha', 10, 0)]));
+
+    expect(p.outcomes[0].atRisk).toBe(true);
+    expect(suggestions(p)).toEqual([]);
+  });
+
+  describe('when a QC block forced its Reviewer\'s own work to move', () => {
+    // Asha's J1 is due Tuesday, reviewed by Ben, whose own work fills Monday afternoon and Tuesday. An urgent Job on
+    // Asha pushes J1 to Tuesday, and its QC block only fits once Ben's own work moves. Chitra is free.
+    const team = schedule(
+      [designer('asha'), designer('ben'), designer('chitra')],
+      [job('J1', 'asha', 7, 1, { reviewerId: 'ben' }), job('B1', 'ben', 7, 4), job('B2', 'ben', 5.5, 4)],
+    );
+    const rush = job('U1', 'asha', 7, 0, { title: 'Rush', reviewerId: 'chitra' });
+    const urgent = (more: Partial<Change> = {}) =>
+      proposeReflow(replan(team).schedule, { type: 'urgent-job', job: rush, ...more } as Change, defaultSettings);
+
+    it('suggests a new Reviewer for that Job', () => {
+      const p = urgent();
+
+      expect(p.pulledIn).toEqual([{ designerId: 'ben', forJobs: ['J1'] }]);
+      expect(suggestions(p)).toEqual([{ jobId: 'J1', from: 'ben', to: 'chitra', qcFinish: 1 }]);
+      expect(p.notes).toContain('chitra could review "J1" instead of ben, which would leave ben\'s own work where it is.');
+    });
+
+    it('leaves the Reviewer\'s own work alone once the Lead accepts the suggestion', () => {
+      const before = replan(team).schedule;
+      const p = urgent({ reviewers: { J1: 'chitra' } });
+
+      expect(p.pulledIn).toEqual([]);
+      expect(p.changes.map((c) => [c.jobId, c.reviewer])).toEqual([['J1', { from: 'ben', to: 'chitra' }], ['U1', undefined]]);
+      expect(p.outcomes.filter((o) => o.atRisk)).toEqual([]);
+      const own = (s: Schedule) => s.allocations.filter((a) => a.designerId === 'ben' && a.kind === 'production');
+      expect(own(p.schedule)).toEqual(own(before));
+      expect(suggestions(p)).toEqual([]);
+    });
   });
 });
 

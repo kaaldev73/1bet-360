@@ -69,6 +69,8 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
       setSaving(false);
     }
   };
+  // A Reviewer change joins the pending change if there is one, so the proposal is built again with it.
+  const changeReviewer = (jobId: string, reviewerId: string) => propose(withReviewer(pending?.change ?? null, jobId, reviewerId));
   // Cancelling a change that fits drops the proposal: nothing was saved, so the plan is as it was.
   const cancel = () => {
     setPending(null);
@@ -103,6 +105,9 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
               <button type="button" onClick={() => setAdding('holiday')}>Add a public holiday</button>
             </>
           )}
+          {!adding && (
+            <button type="button" onClick={() => setAdding('change-reviewer')} disabled={saving}>Change a Reviewer</button>
+          )}
           <button type="button" onClick={() => setEditingSettings(true)} disabled={saving}>Planning settings</button>
         </div>
       )}
@@ -122,6 +127,15 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
         <InterruptionForm schedule={schedule} division={division} onPropose={propose} onCancel={() => setAdding(null)} />
       )}
       {adding === 'holiday' && <HolidayForm schedule={schedule} onPropose={propose} onCancel={() => setAdding(null)} />}
+      {adding === 'change-reviewer' && (
+        <ReviewerForm
+          schedule={pending ? pending.proposal.schedule : schedule}
+          division={division}
+          alongside={!!pending}
+          onChange={changeReviewer}
+          onCancel={() => setAdding(null)}
+        />
+      )}
       {pending && (
         <ProposalPanel
           pending={pending}
@@ -131,6 +145,7 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
           onApprove={decide((p) => adapter.confirm(p))}
           onReject={decide((p) => adapter.reject(p))}
           onCancel={cancel}
+          onAcceptReviewer={changeReviewer}
         />
       )}
       {saveError && <div className="ct-message ct-error">{saveError}</div>}
@@ -315,6 +330,63 @@ function HolidayForm({ schedule, onPropose, onCancel }: Omit<ChangeFormProps, 'd
   );
 }
 
+interface ReviewerFormProps {
+  schedule: Schedule; // the pending proposal's, when there is one, so a Job it adds can be chosen
+  division?: string;
+  alongside: boolean; // a proposal is pending, and the change joins it
+  onChange: (jobId: string, reviewerId: string) => void;
+  onCancel: () => void;
+}
+
+// Another Reviewer for a Job. Only that Job's QC block moves. Reviewers are limited to those with the Job's Skill,
+// other than its own Designer.
+function ReviewerForm({ schedule, division, alongside, onChange, onCancel }: ReviewerFormProps): React.ReactElement {
+  const [jobId, setJobId] = React.useState('');
+  const [reviewerId, setReviewerId] = React.useState('');
+  const designers = new Map(schedule.designers.map((d) => [d.id, d]));
+  const jobs = schedule.jobs.filter((j) => j.remainingHours > 0 && (!division || designers.get(j.designerId)?.division === division));
+  const job = jobs.find((j) => j.id === jobId);
+  const reviewers = job ? schedule.designers.filter((d) => d.skills.includes(job.skill) && d.id !== job.designerId && d.id !== job.reviewerId) : [];
+  const valid = !!job && reviewers.some((d) => d.id === reviewerId);
+
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (valid) onChange(jobId, reviewerId);
+  };
+
+  return (
+    <form className="ct-panel ct-form" onSubmit={submit}>
+      <h3>Change a Reviewer</h3>
+      {alongside && <p>The change joins the pending proposal, which is built again with it.</p>}
+      <label>
+        Job{' '}
+        <select value={jobId} onChange={(e) => { setJobId(e.target.value); setReviewerId(''); }}>
+          <option value="">Choose…</option>
+          {jobs.map((j) => <option key={j.id} value={j.id}>{j.title} (reviewed by {designerName(schedule, j.reviewerId)})</option>)}
+        </select>
+      </label>
+      <label>
+        New Reviewer{' '}
+        <select value={reviewerId} onChange={(e) => setReviewerId(e.target.value)} disabled={!job}>
+          <option value="">Choose…</option>
+          {reviewers.map((d) => <option key={d.id} value={d.id}>{d.name} ({d.division})</option>)}
+        </select>
+      </label>
+      <div className="ct-actions">
+        <button type="submit" disabled={!valid}>Check the plan</button>
+        <button type="button" onClick={onCancel}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
+// A Reviewer change on its own, or joined to the pending change.
+function withReviewer(pending: Change | null, jobId: string, reviewerId: string): Change {
+  if (!pending) return { type: 'change-reviewer', jobId, reviewerId };
+  if (pending.type === 'change-reviewer' && pending.jobId === jobId) return { ...pending, reviewerId };
+  return { ...pending, reviewers: { ...pending.reviewers, [jobId]: reviewerId } };
+}
+
 interface SettingsFormProps {
   settings: PlanningSettings;
   pending: boolean; // a proposal is waiting, and saving will build it again
@@ -403,12 +475,13 @@ interface ProposalPanelProps {
   onApprove: () => void;
   onReject: () => void;
   onCancel: () => void;
+  onAcceptReviewer: (jobId: string, reviewerId: string) => void; // builds the proposal again with the suggested Reviewer
 }
 
 // What the change does, before and after, with the Jobs At-risk afterwards and the engine's notes. A change that
 // fits is confirmed or cancelled; a reflow is approved or rejected, and the rejection is recorded.
 function ProposalPanel(props: ProposalPanelProps): React.ReactElement {
-  const { pending, saving, showCurrent, onShowCurrent, onApprove, onReject, onCancel } = props;
+  const { pending, saving, showCurrent, onShowCurrent, onApprove, onReject, onCancel, onAcceptReviewer } = props;
   const { proposal } = pending;
   const s = proposal.schedule;
   const fits = proposal.kind === 'fits';
@@ -445,6 +518,11 @@ function ProposalPanel(props: ProposalPanelProps): React.ReactElement {
                 Reassigned: {designerName(s, c.reassigned.from)} → {designerName(s, c.reassigned.to)}
               </div>
             )}
+            {c.reviewer && (
+              <div className="ct-reassigned">
+                Reviewer: {designerName(s, c.reviewer.from)} → {designerName(s, c.reviewer.to)}
+              </div>
+            )}
             <div>Before: {c.before === null ? 'new Job' : describePieces(s, c.before)}</div>
             <div>After: {describePieces(s, c.after)}</div>
             {outcome?.atRisk && <div className="ct-error">At-risk: {outcome.reasons.map(reasonText).join('; ')}</div>}
@@ -463,6 +541,27 @@ function ProposalPanel(props: ProposalPanelProps): React.ReactElement {
           </ul>
         </div>
       ))}
+      {proposal.reviewerSuggestions.length > 0 && (
+        <div>
+          Suggested Reviewers:
+          <ul>
+            {proposal.reviewerSuggestions.map((x) => (
+              <li key={x.jobId}>
+                <strong>{s.jobs.find((j) => j.id === x.jobId)!.title}</strong>:{' '}
+                {x.to === null ? (
+                  <>no one with the Skill can fit the QC block before the deadline</>
+                ) : (
+                  <>
+                    {designerName(s, x.to)} instead of {designerName(s, x.from)}, QC block done{' '}
+                    {dayLabel(s.calendar.days[x.qcFinish!])}{' '}
+                    <button type="button" onClick={() => onAcceptReviewer(x.jobId, x.to!)} disabled={saving}>Accept</button>
+                  </>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       <div className="ct-actions">
         {fits ? (
           <>

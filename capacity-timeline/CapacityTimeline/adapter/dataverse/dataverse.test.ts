@@ -440,6 +440,24 @@ describe('Dataverse adapter', () => {
       expect(audit).toMatchObject({ obt_changeddesigners: JSON.stringify(['asha', 'ben']) });
     });
 
+    it('approves a Reviewer change: the Job gets its new Reviewer, with its moved QC block, in one commit', async () => {
+      const { store, adapter } = seeded();
+      // The Town hall deck's review moves from Asha to Farah, who has room on Tuesday.
+      const change: Change = { type: 'change-reviewer', jobId: 'J7', reviewerId: 'farah' };
+      const proposal = proposeReflow(await adapter.load(), change, defaultSettings);
+      expect(proposal.kind).toBe('fits');
+
+      await adapter.confirm({ change, proposal });
+
+      expect(store.commits).toHaveLength(1);
+      expect(store.commits[0].filter((w) => w.table === 'obt_job')).toEqual([{ table: 'obt_job', id: 'J7', update: { _obt_reviewer_value: 'farah' } }]);
+      const loaded = await adapter.load();
+      expect(loaded.jobs.find((j) => j.id === 'J7')!.reviewerId).toBe('farah');
+      expect(byPiece(loaded)).toEqual(byPiece(proposal.schedule));
+      const audit = creates(store.commits[0]).find((w) => w.table === 'obt_reflowproposal')!.row;
+      expect(audit).toMatchObject({ obt_name: 'Reviewer of "Town hall deck": Farah', obt_changeddesigners: JSON.stringify(['asha', 'farah']) });
+    });
+
     it('saves an Interruption that fits: the Interruption and the audit record, in one commit', async () => {
       const { store, adapter } = seeded();
       // Ben has room on Tue 10 Nov.

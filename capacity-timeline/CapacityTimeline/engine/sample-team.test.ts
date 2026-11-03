@@ -84,6 +84,17 @@ const expectWorkableMoves = (current: Schedule, p: Proposal, settings: PlanningS
   }
 };
 
+// A suggested Reviewer has the Job's Skill, isn't its Designer or current Reviewer, and finishes the QC block on time.
+const expectWorkableSuggestions = (p: Proposal, label: string) => {
+  if (p.kind === 'fits') expect(p.reviewerSuggestions, label).toEqual([]);
+  for (const x of p.reviewerSuggestions.filter((y) => y.to !== null)) {
+    const job = p.schedule.jobs.find((j) => j.id === x.jobId)!;
+    const to = p.schedule.designers.find((d) => d.id === x.to)!;
+    expect([to.skills.includes(job.skill), to.id === job.designerId, to.id === x.from], `${label} ${job.id}`).toEqual([true, false, false]);
+    expect(x.qcFinish!, `${label} ${job.id}`).toBeLessThanOrEqual(job.deadline);
+  }
+};
+
 const urgentJob = (id: string, title: string, designerId: string, reviewerId: string, skill: string, hours: number, deadline: number): Job => ({
   id, title, designerId, reviewerId, skill, estimatedHours: hours, remainingHours: hours, deadline, status: 'accepted',
 });
@@ -170,6 +181,7 @@ describe('an urgent Job on the sample team', () => {
       const p = addUrgent(current, u, settings);
       expect(p.settings, u.id).toEqual(settings);
       expectWorkableMoves(current, p, settings, u.id);
+      expectWorkableSuggestions(p, u.id);
       if (settings.contiguous) expectContiguous(p.schedule, u.id);
       if (!settings.preemptInProgress) {
         // Jobs in progress don't move.
@@ -254,6 +266,7 @@ describe('reassignment on the sample team', () => {
         + 'Everyone else\'s own work stays where it is.',
       '"Board pack" moves from Asha to Farah, into Farah\'s free time.',
       'Chitra\'s own work moves too, to keep "Board pack" on time.',
+      'Gopal could review "Board pack" instead of Chitra, which would leave Chitra\'s own work where it is.',
     ]);
   });
 
@@ -287,6 +300,69 @@ describe('reassignment on the sample team', () => {
       .map((a) => `${a.designerId} d${a.day} ${a.jobId} ${a.kind} ${a.hours}h`)
       .sort();
     expect(others(p.schedule)).toEqual(others(current()));
+  });
+});
+
+// The prototype's walkthroughs "ripple" (its last step) and "reviewer", re-run with touched-only ripple.
+describe('changing the Reviewer on the sample team', () => {
+  const current = () => replan(sampleTeam()).schedule;
+  const boardPack = urgentJob('U3', 'Board pack', 'asha', 'chitra', 'print', 16, 4);
+  const anyDivision: PlanningSettings = { ...defaultSettings, scope: 'any-division' };
+
+  it('ripple: Chitra was pulled in only for the board pack\'s QC block, so the proposal suggests Gopal instead', () => {
+    const p = addUrgent(current(), boardPack, anyDivision);
+
+    // Gopal is in Farah's Division, and Farah now has the board pack.
+    expect(p.reviewerSuggestions).toEqual([{ jobId: 'U3', from: 'chitra', to: 'gopal', qcFinish: 3 }]);
+    expect(p.notes).toContain('Gopal could review "Board pack" instead of Chitra, which would leave Chitra\'s own work where it is.');
+  });
+
+  it('ripple: once the Lead accepts Gopal, the board pack moves 1 Job and nobody else\'s own work changes', () => {
+    const before = current();
+    const p = proposeReflow(before, { type: 'urgent-job', job: boardPack, reviewers: { U3: 'gopal' } }, anyDivision);
+
+    expect(p.changes.map((c) => c.jobId)).toEqual(['U3']);
+    expect(p.changes[0].reassigned).toEqual({ from: 'asha', to: 'farah' });
+    expect(p.pulledIn).toEqual([]);
+    expect(planOf(p, 'gopal').filter((line) => line.includes('U3'))).toEqual(['d3 U3 QC 2.5h']);
+    expect(atRiskOf(p)).toEqual([]);
+    expect(p.reviewerSuggestions).toEqual([]);
+    const others = (s: Schedule) => s.allocations
+      .filter((a) => a.jobId !== 'U3')
+      .map((a) => `${a.designerId} d${a.day} ${a.jobId} ${a.kind} ${a.hours}h`)
+      .sort();
+    expect(others(p.schedule)).toEqual(others(before));
+  });
+
+  // The walkthrough's leave change arrives with ticket 11. Until then Asha's Mon to Wed off is on the schedule, and
+  // the team is re-planned around it.
+  const onLeave = () => ({ ...current(), leave: { asha: [0, 1, 2] } });
+
+  it('reviewer: with Asha away, the Town hall deck waits for her review, and the proposal suggests Farah', () => {
+    const p = replan(onLeave(), anyDivision);
+
+    expect(atRiskOf(p)).toContainEqual(['J7', ['qc-late']]);
+    // No one else in Global has the presentation Skill, so the suggestion comes from another Division.
+    expect(p.reviewerSuggestions.find((x) => x.jobId === 'J7')).toEqual({ jobId: 'J7', from: 'asha', to: 'farah', qcFinish: 1 });
+  });
+
+  it('reviewer: accepting Farah rebuilds the proposal with her as the Town hall deck\'s Reviewer, and it is on time', () => {
+    const p = proposeReflow(onLeave(), { type: 'replan', reviewers: { J7: 'farah' } }, anyDivision);
+
+    expect(atRiskOf(p).map(([id]) => id)).not.toContain('J7');
+    expect(p.changes.find((c) => c.jobId === 'J7')!.reviewer).toEqual({ from: 'asha', to: 'farah' });
+    expect(p.reviewerSuggestions.map((x) => x.jobId)).not.toContain('J7');
+  });
+
+  it('reviewer: on the plan around Asha\'s leave, giving Farah the review on its own moves only its QC block', () => {
+    const planned = replan(onLeave(), anyDivision).schedule;
+
+    const p = proposeReflow(planned, { type: 'change-reviewer', jobId: 'J7', reviewerId: 'farah' }, anyDivision);
+
+    expect(p.kind).toBe('fits');
+    expect(p.changes.map((c) => [c.jobId, c.reviewer])).toEqual([['J7', { from: 'asha', to: 'farah' }]]);
+    expect(planOf(p, 'farah').filter((line) => line.includes('J7'))).toEqual(['d1 J7 QC 1.5h']);
+    expect(atRiskOf(p).map(([id]) => id)).not.toContain('J7');
   });
 });
 
@@ -460,6 +536,7 @@ describe('planning invariants: less capacity on the sample team', () => {
     it.each(changes)('%s', (_, change, touchedOf) => {
       const p = proposeReflow(current, change, settings);
       expectWorkableMoves(current, p, settings, 'capacity change');
+      expectWorkableSuggestions(p, 'capacity change');
       const touched = new Set([...touchedOf(current), ...p.pulledIn.map((x) => x.designerId)]);
       const designerOf = new Map(current.jobs.map((j) => [j.id, j.designerId]));
       const after = p.schedule;

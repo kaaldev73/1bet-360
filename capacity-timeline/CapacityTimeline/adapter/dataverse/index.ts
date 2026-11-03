@@ -42,10 +42,10 @@ export function dataverseAdapter(store: RowStore, window: PlanningWindow, option
     },
 
     // Writes an approved proposal in one commit: the Interruption or holiday it was built for, its new Jobs, the new
-    // Designer of each Job it reassigns, the planned allocations that moved, and the audit record. Of each changed Job's stored pieces, only those that
-    // differ from the proposal are deleted, and only the proposal's new pieces are created. If a changed Job's stored
-    // pieces are no longer the ones the proposal started from, someone else has changed the plan since, and nothing
-    // is written.
+    // Designer or Reviewer of each Job it reassigns or reviews differently, the planned allocations that moved, and the
+    // audit record. Of each changed Job's stored pieces, only those that differ from the proposal are deleted, and only
+    // the proposal's new pieces are created. If a changed Job's stored pieces are no longer the ones the proposal started
+    // from, someone else has changed the plan since, and nothing is written.
     async confirm(confirmation) {
       const { proposal } = confirmation;
       const [stored, skills] = await Promise.all([store.rows('obt_plannedallocation'), store.rows('obt_skill')]);
@@ -60,7 +60,16 @@ export function dataverseAdapter(store: RowStore, window: PlanningWindow, option
           throw new Error(`The plan for "${job.title}" has changed since this proposal was built. Build it again.`);
         }
         if (c.before === null) writes.push({ table: 'obt_job', row: jobRow(job, window, skillId) });
-        else if (c.reassigned) writes.push({ table: 'obt_job', id: job.id, update: { _obt_designer_value: job.designerId } });
+        else if (c.reassigned || c.reviewer) {
+          writes.push({
+            table: 'obt_job',
+            id: job.id,
+            update: {
+              ...(c.reassigned && { _obt_designer_value: job.designerId }),
+              ...(c.reviewer && { _obt_reviewer_value: job.reviewerId }),
+            },
+          });
+        }
         const after = c.after.map(pieceOf);
         const kept = new Set<number>(); // indexes into after of pieces already stored
         for (const r of rows) {
@@ -339,6 +348,11 @@ function changeName(change: Change, s: Schedule, window: PlanningWindow): string
     }
     case 'holiday':
       return `Public holiday: ${change.office} office on ${dateOfDay(window, change.day)}`;
+    case 'change-reviewer': {
+      const title = s.jobs.find((j) => j.id === change.jobId)?.title ?? change.jobId;
+      const name = s.designers.find((d) => d.id === change.reviewerId)?.name ?? change.reviewerId;
+      return `Reviewer of "${title}": ${name}`;
+    }
   }
 }
 
@@ -348,6 +362,7 @@ function changeRows(change: Change, window: PlanningWindow, newId: () => string)
   switch (change.type) {
     case 'replan':
     case 'urgent-job':
+    case 'change-reviewer':
       return [];
     case 'interruption':
       return [{
