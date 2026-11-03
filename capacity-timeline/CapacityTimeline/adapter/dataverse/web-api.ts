@@ -1,12 +1,14 @@
-// Rows from Dataverse through the PCF Web API. Dataverse applies the user's security role, so each user
-// only gets the rows they may read. Not covered by tests: check it by hand in the dev environment.
+// Rows to and from Dataverse through the Web API. Dataverse applies the user's security role, so each user
+// only gets the rows they may read, and only a Lead may create planned allocations.
+// Not covered by tests: check it by hand in the dev environment.
 
-import { COLUMNS } from './schema';
-import type { RowSource, Table, Tables } from './schema';
+import { COLUMNS, ENTITY_SETS, LOOKUPS } from './schema';
+import type { RowCreate, RowStore, Table, Tables } from './schema';
 
 const PAGE_SIZE = 5000;
+const API = '/api/data/v9.2';
 
-export function webApiRows(webAPI: ComponentFramework.WebApi): RowSource {
+export function webApiStore(webAPI: ComponentFramework.WebApi): RowStore {
   return {
     async rows<T extends Table>(table: T): Promise<Tables[T][]> {
       const rows: Tables[T][] = [];
@@ -19,5 +21,63 @@ export function webApiRows(webAPI: ComponentFramework.WebApi): RowSource {
       }
       return rows;
     },
+
+    // PCF's webAPI creates one row at a time, so a commit goes as a single $batch changeset, which Dataverse
+    // applies all or nothing. The component runs inside the model-driven app, on the environment's own origin.
+    async commit(creates: RowCreate[]): Promise<void> {
+      if (!creates.length) return;
+      const batch = `batch_${crypto.randomUUID()}`;
+      const changeset = `changeset_${crypto.randomUUID()}`;
+      const parts = creates.map((c, i) => [
+        `--${changeset}`,
+        'Content-Type: application/http',
+        'Content-Transfer-Encoding: binary',
+        `Content-ID: ${i + 1}`,
+        '',
+        `POST ${location.origin}${API}/${ENTITY_SETS[c.table]} HTTP/1.1`,
+        'Content-Type: application/json; type=entry',
+        '',
+        JSON.stringify(writeShape(c)),
+      ].join('\r\n'));
+      const body = [
+        `--${batch}`,
+        `Content-Type: multipart/mixed; boundary=${changeset}`,
+        '',
+        ...parts,
+        `--${changeset}--`,
+        `--${batch}--`,
+        '',
+      ].join('\r\n');
+      const response = await fetch(`${API}/$batch`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': `multipart/mixed; boundary=${batch}`,
+          Accept: 'application/json',
+          'OData-MaxVersion': '4.0',
+          'OData-Version': '4.0',
+        },
+        body,
+      });
+      const text = await response.text();
+      // A failed changeset fails the batch, but check the inner responses too.
+      const failed = /HTTP\/1\.1 [45]\d\d[^\r\n]*/.exec(text);
+      if (!response.ok || failed) throw new Error(`Dataverse didn't save the change: ${failed?.[0] ?? response.status} ${errorMessage(text)}`);
+    },
   };
+}
+
+// Read-shape lookups (`_obt_designer_value`) become `obt_Designer@odata.bind: "/obt_designers(<id>)"`.
+function writeShape({ table, row }: RowCreate): Record<string, unknown> {
+  const lookups = LOOKUPS[table];
+  const body: Record<string, unknown> = {};
+  for (const [column, value] of Object.entries(row)) {
+    const lookup = lookups[column];
+    if (!lookup) body[column] = value;
+    else if (value !== null) body[`${lookup.navigation}@odata.bind`] = `/${lookup.entitySet}(${String(value)})`;
+  }
+  return body;
+}
+
+function errorMessage(text: string): string {
+  return /"message"\s*:\s*"([^"]*)"/.exec(text)?.[1] ?? '';
 }

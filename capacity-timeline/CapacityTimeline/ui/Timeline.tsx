@@ -1,36 +1,242 @@
 import * as React from 'react';
-import type { ScheduleAdapter } from '../adapter';
-import { capacityOf, outcomesOf, qcBlockHours, utilization } from '../engine';
-import type { Allocation, AtRiskReason, Day, Designer, Job, JobOutcome, Schedule } from '../engine';
+import type { Confirmation, ScheduleAdapter } from '../adapter';
+import { capacityOf, defaultSettings, outcomesOf, proposeReflow, qcBlockHours, utilization } from '../engine';
+import type { Allocation, AtRiskReason, Change, Day, Designer, Job, JobOutcome, Schedule } from '../engine';
 
-// Renders the schedule. Every number shown comes from the engine; nothing here plans.
+// Renders the schedule and proposals, and collects changes from the Lead. Every number shown comes from
+// the engine; nothing here plans.
 
 interface TimelineProps {
   adapter: ScheduleAdapter;
   division?: string; // show one Division only; empty shows all four
 }
 
+// A change the Lead has made, and the engine's proposal for it, waiting to be confirmed or cancelled.
+type Pending = Confirmation;
+
 export function Timeline({ adapter, division }: TimelineProps): React.ReactElement {
   const [schedule, setSchedule] = React.useState<Schedule | null>(null);
   const [error, setError] = React.useState<string | null>(null);
+  const [reloads, setReloads] = React.useState(0); // bumped to reload after a confirmation
+  const [adding, setAdding] = React.useState(false);
+  const [pending, setPending] = React.useState<Pending | null>(null);
+  const [saving, setSaving] = React.useState(false);
+  const [saveError, setSaveError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     let live = true;
     adapter.load().then(
       (s) => live && setSchedule(s),
-      (e: unknown) => live && setError(e instanceof Error ? e.message : String(e)),
+      (e: unknown) => live && setError(messageOf(e)),
     );
     return () => {
       live = false;
     };
-  }, [adapter]);
+  }, [adapter, reloads]);
 
   if (error) return <div className="ct-message ct-error">Couldn&apos;t load the capacity timeline: {error}</div>;
   if (!schedule) return <div className="ct-message">Loading the capacity timeline…</div>;
-  return <TimelineGrid schedule={schedule} division={division} />;
+
+  const propose = (change: Change) => {
+    try {
+      const settings = defaultSettings; // until ticket 07's settings surface
+      setPending({ change, settings, proposal: proposeReflow(schedule, change, settings) });
+      setAdding(false);
+      setSaveError(null);
+    } catch (e) {
+      setSaveError(messageOf(e));
+    }
+  };
+  // Cancelling drops the proposal: nothing was saved, so the plan is as it was.
+  const cancel = () => {
+    setPending(null);
+    setSaveError(null);
+  };
+  const confirm = async () => {
+    if (!pending) return;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await adapter.confirm(pending);
+      setPending(null);
+      setReloads((n) => n + 1);
+    } catch (e) {
+      setSaveError(messageOf(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const shown = pending ? pending.proposal.schedule : schedule;
+  return (
+    <div className="ct-root">
+      {!pending && !adding && (
+        <div className="ct-toolbar">
+          <button type="button" onClick={() => setAdding(true)}>Add urgent Job</button>
+        </div>
+      )}
+      {adding && (
+        <UrgentJobForm schedule={schedule} division={division} onPropose={propose} onCancel={() => setAdding(false)} />
+      )}
+      {pending && (
+        <ProposalPanel pending={pending} saving={saving} onConfirm={confirm} onCancel={cancel} />
+      )}
+      {saveError && <div className="ct-message ct-error">{saveError}</div>}
+      <TimelineGrid
+        schedule={shown}
+        division={division}
+        proposed={new Set(pending?.proposal.changes.map((c) => c.jobId) ?? [])}
+      />
+    </div>
+  );
 }
 
-function TimelineGrid({ schedule, division }: { schedule: Schedule; division?: string }): React.ReactElement {
+interface UrgentJobFormProps {
+  schedule: Schedule;
+  division?: string;
+  onPropose: (change: Change) => void;
+  onCancel: () => void;
+}
+
+// The Job the Lead is adding. Designers and Reviewers are limited to those with the Skill, and a Reviewer
+// can't be the Job's own Designer.
+function UrgentJobForm({ schedule, division, onPropose, onCancel }: UrgentJobFormProps): React.ReactElement {
+  const [title, setTitle] = React.useState('');
+  const [skill, setSkill] = React.useState('');
+  const [designerId, setDesignerId] = React.useState('');
+  const [reviewerId, setReviewerId] = React.useState('');
+  const [estimate, setEstimate] = React.useState('');
+  const [deadline, setDeadline] = React.useState('');
+
+  const skills = [...new Set(schedule.designers.flatMap((d) => d.skills))].sort();
+  const skilled = schedule.designers.filter((d) => d.skills.includes(skill));
+  const inDivision = skilled.filter((d) => !division || d.division === division);
+  const designers = inDivision.length ? inDivision : skilled;
+  const reviewers = skilled.filter((d) => d.id !== designerId);
+  const estimatedHours = Number(estimate);
+  const valid = title.trim() && designers.some((d) => d.id === designerId) && reviewers.some((d) => d.id === reviewerId)
+    && estimatedHours > 0 && deadline !== '';
+
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!valid) return;
+    const job: Job = {
+      id: crypto.randomUUID(),
+      title: title.trim(),
+      designerId,
+      reviewerId,
+      skill,
+      estimatedHours,
+      remainingHours: estimatedHours,
+      deadline: Number(deadline),
+      status: 'accepted',
+    };
+    onPropose({ type: 'urgent-job', job });
+  };
+
+  return (
+    <form className="ct-panel ct-form" onSubmit={submit}>
+      <h3>Add an urgent Job</h3>
+      <label>Title <input value={title} onChange={(e) => setTitle(e.target.value)} /></label>
+      <label>
+        Skill{' '}
+        <select value={skill} onChange={(e) => setSkill(e.target.value)}>
+          <option value="">Choose…</option>
+          {skills.map((name) => <option key={name} value={name}>{name}</option>)}
+        </select>
+      </label>
+      <label>
+        Designer{' '}
+        <select value={designerId} onChange={(e) => setDesignerId(e.target.value)} disabled={!skill}>
+          <option value="">Choose…</option>
+          {designers.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+        </select>
+      </label>
+      <label>
+        Reviewer{' '}
+        <select value={reviewerId} onChange={(e) => setReviewerId(e.target.value)} disabled={!designerId}>
+          <option value="">Choose…</option>
+          {reviewers.map((d) => <option key={d.id} value={d.id}>{d.name} ({d.division})</option>)}
+        </select>
+      </label>
+      <label>
+        Estimated hours{' '}
+        <input type="number" min={0.5} step={0.5} value={estimate} onChange={(e) => setEstimate(e.target.value)} />
+      </label>
+      <label>
+        Deadline{' '}
+        <select value={deadline} onChange={(e) => setDeadline(e.target.value)}>
+          <option value="">Choose…</option>
+          {schedule.calendar.days.map((iso, day) => <option key={iso} value={day}>{dayLabel(iso)}</option>)}
+        </select>
+      </label>
+      <div className="ct-actions">
+        <button type="submit" disabled={!valid}>Find where it fits</button>
+        <button type="button" onClick={onCancel}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
+interface ProposalPanelProps {
+  pending: Pending;
+  saving: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}
+
+// Where the change lands, before and after, with the engine's notes. Only a proposal that fits can be
+// confirmed until reflows are built.
+function ProposalPanel({ pending, saving, onConfirm, onCancel }: ProposalPanelProps): React.ReactElement {
+  const { proposal } = pending;
+  const s = proposal.schedule;
+  const fits = proposal.kind === 'fits';
+  const outcomes = new Map(proposal.outcomes.map((o) => [o.jobId, o]));
+  return (
+    <section className={`ct-panel ct-proposal ${fits ? 'ct-proposal-fits' : 'ct-proposal-reflow'}`}>
+      <h3>{fits ? 'Fits without moving anything' : 'Needs a reflow'}</h3>
+      <ul className="ct-notes">
+        {proposal.notes.map((note) => <li key={note}>{note}</li>)}
+      </ul>
+      {proposal.changes.map((c) => {
+        const job = s.jobs.find((j) => j.id === c.jobId)!;
+        const outcome = outcomes.get(c.jobId);
+        return (
+          <div key={c.jobId} className="ct-change">
+            <strong>{job.title}</strong> (due {dayLabel(s.calendar.days[job.deadline])})
+            <div>Before: {c.before === null ? 'new Job' : describePieces(s, c.before)}</div>
+            <div>After: {describePieces(s, c.after)}</div>
+            {outcome?.atRisk && <div className="ct-error">At-risk: {outcome.reasons.map(reasonText).join('; ')}</div>}
+          </div>
+        );
+      })}
+      {!fits && <p>The timeline can&apos;t build reflow proposals yet, so this change can&apos;t be saved.</p>}
+      <div className="ct-actions">
+        {fits && <button type="button" onClick={onConfirm} disabled={saving}>{saving ? 'Saving…' : 'Confirm'}</button>}
+        <button type="button" onClick={onCancel} disabled={saving}>Cancel</button>
+      </div>
+    </section>
+  );
+}
+
+// e.g. "Ben: Tue 3 Nov 5h, Wed 4 Nov 1h · QC Asha: Wed 11 Nov 0.5h"
+function describePieces(s: Schedule, pieces: Allocation[]): string {
+  const part = (kind: Allocation['kind']) => {
+    const mine = pieces.filter((a) => a.kind === kind);
+    if (!mine.length) return '';
+    return `${designerName(s, mine[0].designerId)}: ` + mine.map((a) => `${dayLabel(s.calendar.days[a.day])} ${hours(a.hours)}`).join(', ');
+  };
+  const qc = part('qc');
+  return [part('production'), qc && `QC ${qc}`].filter(Boolean).join(' · ') || 'nothing planned';
+}
+
+interface TimelineGridProps {
+  schedule: Schedule;
+  division?: string;
+  proposed: Set<string>; // Jobs a pending proposal changes, highlighted
+}
+
+function TimelineGrid({ schedule, division, proposed }: TimelineGridProps): React.ReactElement {
   const [hoveredJob, setHoveredJob] = React.useState<string | null>(null);
   const outcomes = new Map(outcomesOf(schedule).map((o) => [o.jobId, o]));
   const usage = utilization(schedule);
@@ -42,7 +248,7 @@ function TimelineGrid({ schedule, division }: { schedule: Schedule; division?: s
   const atRisk = [...outcomes.values()].filter((o) => o.atRisk && shown.has(o.designerId));
 
   return (
-    <div className="ct-root">
+    <div>
       {unknownDivision && (
         <div className="ct-message">There&apos;s no Division called &ldquo;{division}&rdquo;, so every Division is shown.</div>
       )}
@@ -77,6 +283,7 @@ function TimelineGrid({ schedule, division }: { schedule: Schedule; division?: s
                     jobs={jobs}
                     outcomes={outcomes}
                     hoveredJob={hoveredJob}
+                    proposed={proposed}
                     onHover={setHoveredJob}
                   />
                 ))}
@@ -111,10 +318,11 @@ interface DayCellProps {
   jobs: Map<string, Job>;
   outcomes: Map<string, JobOutcome>;
   hoveredJob: string | null;
+  proposed: Set<string>;
   onHover: (jobId: string | null) => void;
 }
 
-function DayCell({ schedule, designer, day, jobs, outcomes, hoveredJob, onHover }: DayCellProps): React.ReactElement {
+function DayCell({ schedule, designer, day, jobs, outcomes, hoveredJob, proposed, onHover }: DayCellProps): React.ReactElement {
   const capacity = capacityOf(schedule, designer.id, day);
   const pieces = schedule.allocations.filter((a) => a.designerId === designer.id && a.day === day);
   const planned = pieces.reduce((t, a) => t + a.hours, 0);
@@ -141,6 +349,7 @@ function DayCell({ schedule, designer, day, jobs, outcomes, hoveredJob, onHover 
         const classes = ['ct-piece'];
         if (qc) classes.push('ct-piece-qc');
         if (outcome?.atRisk) classes.push('ct-piece-at-risk');
+        if (proposed.has(a.jobId)) classes.push('ct-piece-proposed');
         if (hoveredJob === a.jobId) classes.push('ct-piece-linked');
         return (
           <div
@@ -200,6 +409,10 @@ function reasonText(r: AtRiskReason): string {
     case 'qc-unplanned':
       return `${hours(r.hours)} of the QC block doesn't fit in the planning window`;
   }
+}
+
+function messageOf(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
 }
 
 function designerName(s: Schedule, id: string): string {

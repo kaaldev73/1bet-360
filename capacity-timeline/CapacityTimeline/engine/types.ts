@@ -28,6 +28,7 @@ export interface Job {
   remainingHours: number; // production hours still to do
   deadline: Day; // production and the QC block must be done by the end of this day
   status: JobStatus;
+  urgent?: boolean; // added by the Lead as urgent work
 }
 
 export interface Allocation {
@@ -53,7 +54,9 @@ export interface PlanningSettings {
 
 export const defaultSettings: PlanningSettings = { step: 0.5 };
 
-export type Change = { type: 'replan' };
+export type Change =
+  | { type: 'replan' } // plan every active Job from scratch
+  | { type: 'urgent-job'; job: Job }; // a new Job the Lead adds as urgent
 
 export type AtRiskReason =
   | { kind: 'production-late' } // production finishes after the deadline
@@ -71,8 +74,17 @@ export interface JobOutcome {
   pieces: number; // production days used
 }
 
+// A Job whose plan the proposal changes: its production and QC pieces before and after.
+export interface JobChange {
+  jobId: string;
+  before: Allocation[] | null; // null for a Job the change adds
+  after: Allocation[];
+}
+
 export interface Proposal {
-  kind: 'fits' | 'reflow';
+  kind: 'fits' | 'reflow'; // fits: nothing already planned moves, so the Lead just confirms it
   schedule: Schedule; // becomes the current schedule when the Lead approves
   outcomes: JobOutcome[];
+  changes: JobChange[];
+  notes: string[]; // plain-English explanations for the Lead
 }

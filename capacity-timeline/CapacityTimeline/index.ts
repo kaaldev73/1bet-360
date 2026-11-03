@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { fixtureAdapter } from './adapter';
 import type { ScheduleAdapter } from './adapter';
-import { dataverseAdapter, webApiRows } from './adapter/dataverse';
+import { dataverseAdapter, webApiStore } from './adapter/dataverse';
 import type { PlanningWindow } from './adapter/dataverse';
 import { IInputs, IOutputs } from './generated/ManifestTypes';
 import { Timeline } from './ui/Timeline';
@@ -36,7 +36,9 @@ export class CapacityTimeline implements ComponentFramework.ReactControl<IInputs
     };
     const key = `${source} ${window.start} ${window.days}`;
     if (!this.adapter || key !== this.adapterKey) {
-      this.adapter = source === 'fixture' ? fixtureAdapter : dataverseAdapter(webApiRows(context.webAPI), window);
+      this.adapter = source === 'fixture'
+        ? fixtureAdapter()
+        : dataverseAdapter(webApiStore(context.webAPI), window);
       this.adapterKey = key;
     }
     return this.adapter;

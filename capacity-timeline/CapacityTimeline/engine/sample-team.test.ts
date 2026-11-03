@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { sampleTeam } from '../fixtures/sample-team';
 import { defaultSettings, proposeReflow, qcBlockHours } from './index';
-import type { PlanningSettings, Proposal, Schedule } from './index';
+import type { Job, PlanningSettings, Proposal, Schedule } from './index';
 
 const replan = (s: Schedule, settings: PlanningSettings = defaultSettings): Proposal =>
   proposeReflow(s, { type: 'replan' }, settings);
@@ -59,6 +59,79 @@ describe('the sample team, planned from scratch', () => {
       ['J5', [{ kind: 'qc-late' }]],
       ['J7', [{ kind: 'qc-late' }]],
     ]);
+  });
+});
+
+const urgentJob = (id: string, title: string, designerId: string, reviewerId: string, skill: string, hours: number, deadline: number): Job => ({
+  id, title, designerId, reviewerId, skill, estimatedHours: hours, remainingHours: hours, deadline, status: 'accepted',
+});
+
+const addUrgent = (s: Schedule, job: Job): Proposal => proposeReflow(s, { type: 'urgent-job', job }, defaultSettings);
+
+// The prototype's walkthroughs "squeeze" and "urgent", on the team as planned before anything changes.
+describe('an urgent Job on the sample team', () => {
+  it('squeezes into the holes in Ben\'s week without moving anything (walkthrough "squeeze")', () => {
+    // Ben's "Social post set" has reached peer review QC early: its production is done, and Asha's QC block on it
+    // stays where it is. (Ticket 12 makes that a change of its own.) That leaves Ben free on Tuesday and Wednesday.
+    const planned = replan(sampleTeam()).schedule;
+    const current: Schedule = {
+      ...planned,
+      jobs: planned.jobs.map((j) => (j.id === 'J5' ? { ...j, remainingHours: 0 } : j)),
+      allocations: planned.allocations.filter((a) => !(a.jobId === 'J5' && a.kind === 'production')),
+    };
+
+    // A 7h award entry for Ben, reviewed by Asha, due Thu 12 Nov.
+    const p = addUrgent(current, urgentJob('U2', 'Award entry graphics', 'ben', 'asha', 'illustration', 7, 8));
+
+    expect(p.kind).toBe('fits');
+    expect(p.schedule.allocations.slice(0, current.allocations.length)).toEqual(current.allocations);
+    expect(p.changes.map((c) => c.jobId)).toEqual(['U2']);
+    // The prototype's numbers: 5h Tue, 1h Wed and 1h the following Tue, skipping three working days.
+    // Asha's QC block waits for her free half hour on Wed 11 Nov and finishes on the deadline.
+    expect(planOf(p, 'ben').filter((line) => line.includes('U2'))).toEqual(['d1 U2 5h', 'd2 U2 1h', 'd6 U2 1h']);
+    expect(planOf(p, 'asha').filter((line) => line.includes('U2'))).toEqual(['d7 U2 QC 0.5h', 'd8 U2 QC 1h']);
+    expect(p.outcomes.filter((o) => o.atRisk)).toEqual([]);
+  });
+
+  it('needs a reflow when it lands on a Designer who is full before its deadline (walkthrough "urgent")', () => {
+    const current = replan(sampleTeam()).schedule;
+
+    // An 8h CEO keynote deck for Asha, reviewed by Chitra, due Mon 9 Nov. Asha is full until Wed 11 Nov.
+    const p = addUrgent(current, urgentJob('U1', 'CEO keynote deck', 'asha', 'chitra', 'presentation', 8, 5));
+
+    expect(p.kind).toBe('reflow');
+    expect(p.notes).toEqual([
+      '"CEO keynote deck" doesn\'t fit into free time before its deadline without moving planned work. It needs a reflow.',
+    ]);
+    expect(p.outcomes.filter((o) => o.atRisk).map((o) => [o.jobId, o.reasons])).toEqual([
+      ['U1', [{ kind: 'production-late' }, { kind: 'qc-late' }]],
+    ]);
+  });
+
+  it('keeps every Designer\'s existing plan exactly, and stays within capacity, whether or not it fits', () => {
+    const current = replan(sampleTeam()).schedule;
+    const urgents = [
+      urgentJob('U1', 'Small fix', 'gopal', 'farah', 'print', 3, 2),
+      urgentJob('U2', 'Long deck', 'farah', 'hana', 'presentation', 30, 14),
+      urgentJob('U3', 'Rush poster', 'ben', 'dev', 'illustration', 4, 1),
+      urgentJob('U4', 'Huge report', 'chitra', 'asha', 'print', 80, 14),
+    ];
+
+    for (const u of urgents) {
+      const p = addUrgent(current, u);
+      expect(p.schedule.allocations.filter((a) => a.jobId !== u.id), u.id).toEqual(current.allocations);
+      expect(p.changes.map((c) => c.jobId), u.id).toEqual([u.id]);
+      const used = new Map<string, number>();
+      for (const a of p.schedule.allocations) used.set(a.designerId + '|' + a.day, (used.get(a.designerId + '|' + a.day) ?? 0) + a.hours);
+      for (const [k, hours] of used) {
+        const [designerId, day] = k.split('|');
+        const designer = current.designers.find((d) => d.id === designerId)!;
+        // The team has no leave or Interruptions, so a day's capacity is the Production capacity, or 0 on a holiday.
+        const holiday = (current.calendar.holidays[designer.office] ?? []).includes(Number(day));
+        expect(hours, `${u.id} ${k}`).toBeLessThanOrEqual((holiday ? 0 : designer.productionCapacity) + 1e-9);
+      }
+    }
+    expect(urgents.map((u) => addUrgent(current, u).kind)).toEqual(['fits', 'fits', 'reflow', 'reflow']);
   });
 });
 

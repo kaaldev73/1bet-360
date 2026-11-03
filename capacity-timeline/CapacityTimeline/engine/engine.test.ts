@@ -93,6 +93,78 @@ describe('replan', () => {
   });
 });
 
+describe('an urgent Job', () => {
+  // Asha has J1 on Monday and a free afternoon; the rest of her week is free.
+  const current = () => replan(schedule([designer('asha'), designer('ben')], [job('J1', 'asha', 4, 4)])).schedule;
+  const urgent = (s: Schedule, u: Job): Proposal => proposeReflow(s, { type: 'urgent-job', job: u }, defaultSettings);
+
+  it('fits into free time without moving anything already planned, and the Lead sees where it lands', () => {
+    const before = current();
+
+    const p = urgent(before, job('U1', 'asha', 5, 2, { title: 'CEO note' }));
+
+    expect(p.kind).toBe('fits');
+    expect(plan(p)).toEqual([
+      'asha d0 J1 4h', 'reviewer d0 J1 QC 1h',
+      'asha d0 U1 3h', 'asha d1 U1 2h', 'reviewer d1 U1 QC 1h',
+    ]);
+    expect(p.changes).toEqual([{
+      jobId: 'U1',
+      before: null,
+      after: [
+        { jobId: 'U1', designerId: 'asha', day: 0, hours: 3, kind: 'production' },
+        { jobId: 'U1', designerId: 'asha', day: 1, hours: 2, kind: 'production' },
+        { jobId: 'U1', designerId: 'reviewer', day: 1, hours: 1, kind: 'qc' },
+      ],
+    }]);
+    expect(p.outcomes.find((o) => o.jobId === 'U1')).toMatchObject({ finish: 1, qcFinish: 1, atRisk: false });
+    expect(p.notes).toEqual(['"CEO note" fits into free time without moving anything already planned.']);
+    expect(p.schedule.jobs.find((j) => j.id === 'U1')).toMatchObject({ urgent: true, deadline: 2 });
+  });
+
+  it('needs a reflow when its production would finish after the deadline, and moves nothing', () => {
+    const before = current();
+
+    const p = urgent(before, job('U1', 'asha', 12, 0, { title: 'CEO note' }));
+
+    expect(p.kind).toBe('reflow');
+    expect(p.schedule.allocations.filter((a) => a.jobId !== 'U1')).toEqual(before.allocations);
+    expect(p.outcomes.find((o) => o.jobId === 'U1')).toMatchObject({
+      atRisk: true, reasons: [{ kind: 'production-late' }, { kind: 'qc-late' }],
+    });
+    expect(p.notes).toEqual([
+      '"CEO note" doesn\'t fit into free time before its deadline without moving planned work. It needs a reflow.',
+    ]);
+  });
+
+  it('needs a reflow when only its QC block would be late, because the Reviewer is full', () => {
+    // Ben reviews it, and his own Job fills Monday and Tuesday.
+    const s = replan(schedule([designer('asha'), designer('ben')], [job('B1', 'ben', 14, 4)])).schedule;
+
+    const p = urgent(s, job('U1', 'asha', 6, 1, { reviewerId: 'ben' }));
+
+    expect(p.kind).toBe('reflow');
+    expect(p.outcomes.find((o) => o.jobId === 'U1')).toMatchObject({ finish: 0, qcFinish: 2, reasons: [{ kind: 'qc-late' }] });
+  });
+
+  it('leaves the current plan untouched, so cancelling the proposal changes nothing', () => {
+    const before = current();
+    const snapshot = structuredClone(before);
+
+    urgent(before, job('U1', 'asha', 5, 2));
+    urgent(before, job('U2', 'asha', 30, 0));
+
+    expect(before).toEqual(snapshot);
+  });
+
+  it('is refused when it reuses a Job id, or its Reviewer is its own Designer', () => {
+    expect(() => urgent(current(), job('J1', 'asha', 2, 4))).toThrow('There is already a Job "J1"');
+    expect(() => urgent(current(), job('U1', 'asha', 2, 4, { reviewerId: 'asha' }))).toThrow(
+      'A Job\'s Reviewer can\'t be its own Designer',
+    );
+  });
+});
+
 describe('QC blocks', () => {
   it('are 15% of Estimated hours, rounded up to half an hour', () => {
     const size = (estimatedHours: number) => qcBlockHours(job('J', 'asha', estimatedHours, 4));

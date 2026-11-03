@@ -1,16 +1,20 @@
 // The Dataverse adapter: turns ONEBET 360 rows into the engine's Schedule, and a Schedule back into rows.
 // It holds no planning rules: it reads the plan the Lead last approved and never re-plans it.
 
-import type { Allocation, Day, Designer, Job, Schedule } from '../../engine';
-import type { ScheduleAdapter } from '../index';
+import type { Allocation, Change, Day, Designer, Job, Schedule } from '../../engine';
+import type { Confirmation, ScheduleAdapter } from '../index';
 import { dateOfDay, dayOfDate, isWorkingDate, windowDays } from './calendar';
 import type { PlanningWindow } from './calendar';
-import { ALLOCATION_KIND, DIVISION, JOB_STATUS, TABLES } from './schema';
-import type { Rows, RowSource } from './schema';
+import { ALLOCATION_KIND, DIVISION, JOB_STATUS, PROPOSAL_KIND, TABLES } from './schema';
+import type { JobRow, PlannedAllocationRow, ReflowProposalRow, RowCreate, Rows, RowStore } from './schema';
 
 export type { PlanningWindow } from './calendar';
-export type { RowSource } from './schema';
-export { webApiRows } from './web-api';
+export type { RowSink, RowSource, RowStore } from './schema';
+export { webApiStore } from './web-api';
+
+export interface DataverseOptions {
+  newId?: () => string; // ids for created rows
+}
 
 const DEFAULT_PRODUCTION_CAPACITY = 7;
 // Allocation kind choice values back to the engine's kinds.
@@ -18,11 +22,31 @@ const KIND_OF = new Map<number, Allocation['kind']>(Object.entries(ALLOCATION_KI
 // Only Jobs still in production are planned, with their QC blocks. Jobs already in peer review QC wait for ticket 12.
 const PRODUCTION_STATUSES = new Set<number>([JOB_STATUS.accepted, JOB_STATUS.workInProgress]);
 
-export function dataverseAdapter(source: RowSource, window: PlanningWindow): ScheduleAdapter {
+export function dataverseAdapter(store: RowStore, window: PlanningWindow, options: DataverseOptions = {}): ScheduleAdapter {
+  const { newId = () => crypto.randomUUID() } = options;
   return {
     async load() {
-      const loaded = await Promise.all(TABLES.map(async (t) => [t, await source.rows(t)] as const));
+      const loaded = await Promise.all(TABLES.map(async (t) => [t, await store.rows(t)] as const));
       return rowsToSchedule(Object.fromEntries(loaded) as Rows, window);
+    },
+
+    // Creates the proposal's new Jobs, their planned allocations and the audit record in one commit.
+    // Only proposals that add Jobs without moving planned work can be saved until reflows are built.
+    async confirm(confirmation) {
+      const { proposal } = confirmation;
+      if (proposal.kind !== 'fits' || proposal.changes.some((c) => c.before !== null)) {
+        throw new Error('Only a change that fits without moving planned work can be saved yet.');
+      }
+      const skillIds = new Map((await store.rows('obt_skill')).map((r) => [r.obt_name, r.obt_skillid]));
+      const skillId = (name: string) => known(skillIds.get(name), `There's no Skill called "${name}"`);
+      const creates: RowCreate[] = [];
+      for (const c of proposal.changes) {
+        const job = proposal.schedule.jobs.find((j) => j.id === c.jobId)!;
+        creates.push({ table: 'obt_job', row: jobRow(job, window, skillId) });
+        for (const a of c.after) creates.push({ table: 'obt_plannedallocation', row: allocationRow(a, window, newId()) });
+      }
+      creates.push({ table: 'obt_reflowproposal', row: proposalRow(confirmation, window, newId()) });
+      await store.commit(creates);
     },
   };
 }
@@ -57,6 +81,7 @@ function rowsToSchedule(rows: Rows, window: PlanningWindow): Schedule {
     remainingHours: r.obt_remaininghours,
     deadline: dayOfDate(window, r.obt_deadline),
     status: r.obt_status === JOB_STATUS.workInProgress ? 'wip' : 'accepted',
+    ...(r.obt_urgent ? { urgent: true } : {}),
   }));
   const loaded = new Set(jobs.map((j) => j.id));
 
@@ -111,27 +136,8 @@ export function scheduleToRows(s: Schedule, window: PlanningWindow): Rows {
     obt_skill: skills.map((name) => ({ obt_skillid: skillId(name), obt_name: name })),
     obt_designer_skill: s.designers.flatMap((d) =>
       d.skills.map((name) => ({ obt_designerid: d.id, obt_skillid: skillId(name) }))),
-    obt_job: s.jobs.map((j) => ({
-      obt_jobid: j.id,
-      obt_name: j.title,
-      _obt_designer_value: j.designerId,
-      _obt_reviewer_value: j.reviewerId,
-      _obt_skill_value: skillId(j.skill),
-      obt_jobtype: null,
-      obt_estimatedhours: j.estimatedHours,
-      obt_remaininghours: j.remainingHours,
-      obt_deadline: date(j.deadline),
-      obt_status: j.status === 'wip' ? JOB_STATUS.workInProgress : JOB_STATUS.accepted,
-      obt_qcblockhours: null,
-    })),
-    obt_plannedallocation: s.allocations.map((a) => ({
-      obt_plannedallocationid: `${a.jobId}-${a.kind}-${a.designerId}-${a.day}`,
-      _obt_job_value: a.jobId,
-      _obt_designer_value: a.designerId,
-      obt_date: date(a.day),
-      obt_hours: a.hours,
-      obt_kind: ALLOCATION_KIND[a.kind],
-    })),
+    obt_job: s.jobs.map((j) => jobRow(j, window, skillId)),
+    obt_plannedallocation: s.allocations.map((a) => allocationRow(a, window, `${a.jobId}-${a.kind}-${a.designerId}-${a.day}`)),
     // One row per run of consecutive working days, so leave over a weekend stays one row.
     obt_leave: Object.entries(s.leave).flatMap(([designerId, days]) =>
       runs(days).map(([from, to]) => ({
@@ -155,6 +161,70 @@ export function scheduleToRows(s: Schedule, window: PlanningWindow): Rows {
         obt_hours: hours,
       }))),
   };
+}
+
+function jobRow(j: Job, window: PlanningWindow, skillId: (name: string) => string): JobRow {
+  return {
+    obt_jobid: j.id,
+    obt_name: j.title,
+    _obt_designer_value: j.designerId,
+    _obt_reviewer_value: j.reviewerId,
+    _obt_skill_value: skillId(j.skill),
+    obt_jobtype: null,
+    obt_estimatedhours: j.estimatedHours,
+    obt_remaininghours: j.remainingHours,
+    obt_deadline: dateOfDay(window, j.deadline),
+    obt_status: j.status === 'wip' ? JOB_STATUS.workInProgress : JOB_STATUS.accepted,
+    obt_qcblockhours: null,
+    obt_urgent: j.urgent ?? false,
+  };
+}
+
+function allocationRow(a: Allocation, window: PlanningWindow, id: string): PlannedAllocationRow {
+  return {
+    obt_plannedallocationid: id,
+    _obt_job_value: a.jobId,
+    _obt_designer_value: a.designerId,
+    obt_date: dateOfDay(window, a.day),
+    obt_hours: a.hours,
+    obt_kind: ALLOCATION_KIND[a.kind],
+  };
+}
+
+const NAME_LENGTH = 100; // a primary name column's default maximum
+
+function proposalRow({ change, settings, proposal }: Confirmation, window: PlanningWindow, id: string): ReflowProposalRow {
+  const s = proposal.schedule;
+  const title = (jobId: string) => s.jobs.find((j) => j.id === jobId)?.title ?? jobId;
+  const name = (designerId: string) => s.designers.find((d) => d.id === designerId)?.name ?? designerId;
+  // e.g. "Ben: 2026-11-03 5h, 2026-11-04 1h · QC Asha: 2026-11-11 0.5h"
+  const describe = (pieces: Allocation[]) => {
+    const part = (kind: Allocation['kind']) => {
+      const mine = pieces.filter((a) => a.kind === kind);
+      return mine.length ? `${name(mine[0].designerId)}: ` + mine.map((a) => `${dateOfDay(window, a.day)} ${a.hours}h`).join(', ') : '';
+    };
+    const qc = part('qc');
+    return [part('production'), qc && `QC ${qc}`].filter(Boolean).join(' · ') || 'nothing planned';
+  };
+  const lines = proposal.changes.map((c) =>
+    `"${title(c.jobId)}": ${c.before === null ? 'new' : describe(c.before)} → ${describe(c.after)}`);
+  return {
+    obt_reflowproposalid: id,
+    obt_name: changeName(change).slice(0, NAME_LENGTH),
+    obt_kind: PROPOSAL_KIND[proposal.kind],
+    obt_change: JSON.stringify(change),
+    obt_settings: JSON.stringify(settings),
+    obt_summary: [...lines, ...proposal.notes].join('\n'),
+  };
+}
+
+function changeName(change: Change): string {
+  switch (change.type) {
+    case 'replan':
+      return 'Re-plan every Job';
+    case 'urgent-job':
+      return `Urgent Job "${change.job.title}"`;
+  }
 }
 
 // A lookup that must have matched. A miss means the rows disagree, so loading stops rather than show a wrong plan.

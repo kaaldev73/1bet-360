@@ -21,3 +21,14 @@
 .ct-at-risk-marker { display: inline-block; margin-left: 4px; padding: 0 4px; border-radius: 2px; background: #c50f1f; color: #fff; font-size: 10px; }
 .ct-at-risk { padding: 8px 6px; }
 .ct-at-risk h3 { margin: 4px 0; font-size: 13px; }
+.ct-toolbar { padding: 6px 0; }
+.ct-panel { margin: 6px 0; padding: 8px 10px; border: 1px solid #d1d1d1; border-radius: 4px; background: #fafafa; max-width: 720px; }
+.ct-panel h3 { margin: 0 0 6px; font-size: 13px; }
+.ct-form label { display: inline-block; margin: 0 12px 6px 0; }
+.ct-actions { margin-top: 6px; }
+.ct-actions button { margin-right: 6px; }
+.ct-proposal-fits { border-left: 4px solid #107c10; }
+.ct-proposal-reflow { border-left: 4px solid #c50f1f; }
+.ct-notes { margin: 0 0 6px; padding-left: 18px; }
+.ct-change { margin-bottom: 6px; }
+.ct-piece-proposed { outline: 2px solid #107c10; outline-offset: -1px; }

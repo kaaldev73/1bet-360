@@ -21,6 +21,8 @@ export const JOB_STATUS = {
 
 export const ALLOCATION_KIND = { production: 100000000, qc: 100000001 } as const;
 
+export const PROPOSAL_KIND = { fits: 100000000, reflow: 100000001 } as const;
+
 export interface DesignerRow {
   obt_designerid: string;
   obt_name: string;
@@ -52,6 +54,7 @@ export interface JobRow {
   obt_deadline: string;
   obt_status: number; // JOB_STATUS
   obt_qcblockhours: number | null; // QC block size the Lead entered; not read until ticket 12's Lead-entered option
+  obt_urgent: boolean; // added by a Lead as urgent work
 }
 
 export interface PlannedAllocationRow {
@@ -84,6 +87,17 @@ export interface InterruptionRow {
   obt_hours: number;
 }
 
+// A proposal the Lead confirmed, kept for audit. Written, never read by the timeline. Who confirmed it and
+// when are the row's own Created By and Created On, which Dataverse sets.
+export interface ReflowProposalRow {
+  obt_reflowproposalid: string;
+  obt_name: string; // one line: what changed
+  obt_kind: number; // PROPOSAL_KIND
+  obt_change: string; // the engine's Change, as JSON
+  obt_settings: string; // the PlanningSettings the proposal was built with, as JSON
+  obt_summary: string; // each changed Job's plan before and after, then the proposal's notes, one per line
+}
+
 export interface Tables {
   obt_designer: DesignerRow;
   obt_skill: SkillRow;
@@ -109,7 +123,7 @@ export const COLUMNS: { [T in Table]: (keyof Tables[T])[] } = {
   obt_designer_skill: ['obt_designerid', 'obt_skillid'],
   obt_job: [
     'obt_jobid', 'obt_name', '_obt_designer_value', '_obt_reviewer_value', '_obt_skill_value', 'obt_jobtype',
-    'obt_estimatedhours', 'obt_remaininghours', 'obt_deadline', 'obt_status', 'obt_qcblockhours',
+    'obt_estimatedhours', 'obt_remaininghours', 'obt_deadline', 'obt_status', 'obt_qcblockhours', 'obt_urgent',
   ],
   obt_plannedallocation: [
     'obt_plannedallocationid', '_obt_job_value', '_obt_designer_value', 'obt_date', 'obt_hours', 'obt_kind',
@@ -119,7 +133,46 @@ export const COLUMNS: { [T in Table]: (keyof Tables[T])[] } = {
   obt_interruption: ['obt_interruptionid', '_obt_designer_value', 'obt_date', 'obt_hours'],
 };
 
+// The tables the timeline writes to when the Lead confirms a proposal, and the rows it creates in them.
+export interface WriteTables {
+  obt_job: JobRow;
+  obt_plannedallocation: PlannedAllocationRow;
+  obt_reflowproposal: ReflowProposalRow;
+}
+export type WriteTable = keyof WriteTables;
+export type RowCreate = { [T in WriteTable]: { table: T; row: WriteTables[T] } }[WriteTable];
+
+// How each written table's lookups are sent: `_<column>_value` becomes `<navigation property>@odata.bind`
+// pointing at a row in the target table. Navigation properties use the lookup's schema name, assumed here
+// to be the logical name with a capital after the prefix. Check them against the solution once ticket 01's
+// dev environment exists.
+export const LOOKUPS: { [T in WriteTable]: Record<string, { navigation: string; entitySet: string }> } = {
+  obt_job: {
+    _obt_designer_value: { navigation: 'obt_Designer', entitySet: 'obt_designers' },
+    _obt_reviewer_value: { navigation: 'obt_Reviewer', entitySet: 'obt_designers' },
+    _obt_skill_value: { navigation: 'obt_Skill', entitySet: 'obt_skills' },
+  },
+  obt_plannedallocation: {
+    _obt_job_value: { navigation: 'obt_Job', entitySet: 'obt_jobs' },
+    _obt_designer_value: { navigation: 'obt_Designer', entitySet: 'obt_designers' },
+  },
+  obt_reflowproposal: {},
+};
+
+export const ENTITY_SETS: { [T in WriteTable]: string } = {
+  obt_job: 'obt_jobs',
+  obt_plannedallocation: 'obt_plannedallocations',
+  obt_reflowproposal: 'obt_reflowproposals',
+};
+
 // Where rows come from: the PCF Web API in the app, an in-memory fake in tests.
 export interface RowSource {
   rows<T extends Table>(table: T): Promise<Tables[T][]>;
 }
+
+// Where confirmed rows go. All of a commit's rows are created, or none are.
+export interface RowSink {
+  commit(creates: RowCreate[]): Promise<void>;
+}
+
+export type RowStore = RowSource & RowSink;

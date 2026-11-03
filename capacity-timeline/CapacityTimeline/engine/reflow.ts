@@ -1,16 +1,64 @@
 import { capacityOf } from './capacity';
-import type { Allocation, AtRiskReason, Change, Day, Job, JobOutcome, PlanningSettings, Proposal, Schedule } from './types';
+import type {
+  Allocation, AtRiskReason, Change, Day, Job, JobChange, JobOutcome, PlanningSettings, Proposal, Schedule,
+} from './types';
 
 const EPS = 1e-9;
 const QC_FRACTION = 0.15;
 const QC_STEP = 0.5; // QC blocks are sized and split in half hours, whatever the split granularity
 
-// 'replan' re-plans every active Job from scratch. Later changes try to fit first.
+// 'replan' re-plans every active Job from scratch. Other changes first try to fit without moving anything.
+// The current schedule is never modified.
 export function proposeReflow(current: Schedule, change: Change, settings: PlanningSettings): Proposal {
-  void change;
-  const allocations = planAll(current, settings);
-  const schedule: Schedule = { ...current, allocations };
-  return { kind: 'reflow', schedule, outcomes: outcomesOf(schedule) };
+  switch (change.type) {
+    case 'replan':
+      return proposal('reflow', current, { ...current, allocations: planAll(current, settings) }, []);
+    case 'urgent-job':
+      return proposeUrgentJob(current, change.job, settings);
+  }
+}
+
+// Fit first: the urgent Job and its QC block go into free time, around everything already planned. Since nothing
+// else moves, no other Job's outcome can change, so it fits when the new Job itself is on time.
+// Until reflows are built, a Job that doesn't fit is shown as it would land, late, and reported as needing one.
+function proposeUrgentJob(current: Schedule, job: Job, settings: PlanningSettings): Proposal {
+  if (current.jobs.some((j) => j.id === job.id)) throw new Error(`There is already a Job "${job.id}"`);
+  if (job.reviewerId === job.designerId) throw new Error('A Job\'s Reviewer can\'t be its own Designer');
+  const added: Job = { ...job, urgent: true };
+  const placed = place(current, ledgerOf(current.allocations), added, settings);
+  const next: Schedule = { ...current, jobs: [...current.jobs, added], allocations: [...current.allocations, ...placed] };
+  const fits = !outcomeOf(next, added).atRisk;
+  const note = fits
+    ? `"${job.title}" fits into free time without moving anything already planned.`
+    : `"${job.title}" doesn't fit into free time before its deadline without moving planned work. It needs a reflow.`;
+  return proposal(fits ? 'fits' : 'reflow', current, next, [note]);
+}
+
+function proposal(kind: Proposal['kind'], current: Schedule, next: Schedule, notes: string[]): Proposal {
+  return { kind, schedule: next, outcomes: outcomesOf(next), changes: changesBetween(current, next), notes };
+}
+
+// Every active Job whose pieces differ between the two plans, in the order the next schedule lists them.
+function changesBetween(current: Schedule, next: Schedule): JobChange[] {
+  const existing = new Set(current.jobs.map((j) => j.id));
+  const changes: JobChange[] = [];
+  for (const job of activeJobs(next)) {
+    const before = existing.has(job.id) ? piecesOf(current, job.id) : null;
+    const after = piecesOf(next, job.id);
+    if (before === null || !samePieces(before, after)) changes.push({ jobId: job.id, before, after });
+  }
+  return changes;
+}
+
+// A Job's pieces: production first, then the QC block, each by day.
+function piecesOf(s: Schedule, jobId: string): Allocation[] {
+  const order = (a: Allocation) => (a.kind === 'production' ? 0 : 1);
+  return s.allocations.filter((a) => a.jobId === jobId).sort((a, b) => order(a) - order(b) || a.day - b.day);
+}
+
+function samePieces(a: Allocation[], b: Allocation[]): boolean {
+  return a.length === b.length && a.every((x, i) =>
+    x.designerId === b[i].designerId && x.day === b[i].day && x.kind === b[i].kind && Math.abs(x.hours - b[i].hours) < EPS);
 }
 
 // How each active Job fares under a plan, without changing the plan.
@@ -35,18 +83,24 @@ function byDeadline(jobs: Job[]): Job[] {
 type Used = Map<string, number>; // "designer|day" -> hours planned
 const key = (designerId: string, day: Day) => designerId + '|' + day;
 
-// Each Job in turn: production on its Designer as soon as possible, split across days where needed,
-// then its QC block on its Reviewer from the day production finishes. A QC block takes its Job's priority.
+// Each Job in turn, earliest deadline first. A QC block takes its Job's priority.
 function planAll(s: Schedule, settings: PlanningSettings): Allocation[] {
-  const allocations: Allocation[] = [];
   const used: Used = new Map();
-  for (const job of byDeadline(activeJobs(s))) {
-    const production = fill(s, used, job, 'production', 0, settings.step);
-    allocations.push(...production);
-    if (total(production) < job.remainingHours - EPS) continue; // no QC block until production fits
-    allocations.push(...fill(s, used, job, 'qc', lastDay(production)!, QC_STEP));
-  }
-  return allocations;
+  return byDeadline(activeJobs(s)).flatMap((job) => place(s, used, job, settings));
+}
+
+// One Job: production on its Designer as soon as possible, split across days where needed, then its QC block
+// on its Reviewer from the day production finishes. There is no QC block until all of the production fits.
+function place(s: Schedule, used: Used, job: Job, settings: PlanningSettings): Allocation[] {
+  const production = fill(s, used, job, 'production', 0, settings.step);
+  if (total(production) < job.remainingHours - EPS) return production;
+  return [...production, ...fill(s, used, job, 'qc', lastDay(production)!, QC_STEP)];
+}
+
+function ledgerOf(allocations: Allocation[]): Used {
+  const used: Used = new Map();
+  for (const a of allocations) used.set(key(a.designerId, a.day), (used.get(key(a.designerId, a.day)) ?? 0) + a.hours);
+  return used;
 }
 
 // A Job's production on its Designer, or its QC block on its Reviewer, into their free time from a given day on,
