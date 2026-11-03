@@ -3,5 +3,5 @@
 
 export * from './types';
 export { jobsAffectedByLeave, outcomesOf, proposeReflow, qcBlockHours, suggestLeaveDecision } from './reflow';
-export { capacityOf, utilization } from './capacity';
+export { capacityOf, isWorking, overtimeOf, overtimeTotals, utilization } from './capacity';
 export type { Utilization } from './capacity';

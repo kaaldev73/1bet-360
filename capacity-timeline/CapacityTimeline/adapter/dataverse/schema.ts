@@ -37,6 +37,8 @@ export const QC_SIZE = { fraction: 100000000, 'lead-entered': 100000001 } as con
 
 export const REWORK = { queue: 100000000, front: 100000001, unplanned: 100000002 } as const;
 
+export const TIME_ENTRY_LINE = { job: 100000000, qc: 100000001, interruption: 100000002, overtime: 100000003 } as const;
+
 export interface DesignerRow {
   obt_designerid: string;
   obt_name: string;
@@ -106,6 +108,29 @@ export interface InterruptionRow {
   obt_hours: number;
 }
 
+// Overtime hours a Lead approved for a Designer on a day, for a Job where known. Only the Lead security role may create
+// one. Who approved it, and when, are the row's own Created By and Created On, which Dataverse sets. It is for planning:
+// pay uses the actual Overtime on Time entries.
+export interface OvertimeApprovalRow {
+  obt_overtimeapprovalid: string;
+  _obt_designer_value: string;
+  obt_date: string;
+  obt_hours: number;
+  _obt_job_value: string | null; // the Job the Overtime is for, where known
+}
+
+// One line of a Designer's Time entry: the actual hours they worked on a day on a Job, a QC block, an Interruption or
+// Overtime. Designers log them in the app; the timeline neither reads nor writes them. The "Actual Overtime" view
+// lists the Overtime lines per Designer per day, for payment.
+export interface TimeEntryRow {
+  obt_timeentryid: string;
+  _obt_designer_value: string;
+  obt_date: string;
+  obt_line: number; // TIME_ENTRY_LINE
+  obt_hours: number; // actual hours
+  _obt_job_value: string | null; // the Job worked on or reviewed; for an Overtime line, the Job it was for, where known
+}
+
 // A proposal the Lead approved or rejected, kept for audit. Written, never read by the timeline. Who decided and
 // when are the row's own Created By and Created On, which Dataverse sets.
 export interface ReflowProposalRow {
@@ -144,6 +169,7 @@ export interface Tables {
   obt_leave: LeaveRow;
   obt_publicholiday: PublicHolidayRow;
   obt_interruption: InterruptionRow;
+  obt_overtimeapproval: OvertimeApprovalRow;
   obt_planningsettings: PlanningSettingsRow;
 }
 
@@ -152,7 +178,7 @@ export type Table = keyof Tables;
 export type ScheduleTable = Exclude<Table, 'obt_planningsettings'>;
 export const TABLES: ScheduleTable[] = [
   'obt_designer', 'obt_skill', 'obt_designer_skill', 'obt_job',
-  'obt_plannedallocation', 'obt_leave', 'obt_publicholiday', 'obt_interruption',
+  'obt_plannedallocation', 'obt_leave', 'obt_publicholiday', 'obt_interruption', 'obt_overtimeapproval',
 ];
 export type Rows = { [T in ScheduleTable]: Tables[T][] };
 
@@ -172,6 +198,7 @@ export const COLUMNS: { [T in Table]: (keyof Tables[T])[] } = {
   obt_leave: ['obt_leaveid', '_obt_designer_value', 'obt_startdate', 'obt_enddate'],
   obt_publicholiday: ['obt_publicholidayid', 'obt_name', 'obt_office', 'obt_date'],
   obt_interruption: ['obt_interruptionid', '_obt_designer_value', 'obt_date', 'obt_hours'],
+  obt_overtimeapproval: ['obt_overtimeapprovalid', '_obt_designer_value', 'obt_date', 'obt_hours', '_obt_job_value'],
   obt_planningsettings: [
     'obt_planningsettingsid', 'obt_name', 'obt_priority', 'obt_preemptinprogress', 'obt_splitstep', 'obt_contiguous',
     'obt_reassignscope', 'obt_qcwhen', 'obt_qcsize', 'obt_rework',
@@ -179,14 +206,15 @@ export const COLUMNS: { [T in Table]: (keyof Tables[T])[] } = {
 };
 
 // The tables the timeline writes to when the Lead approves or rejects a proposal or saves Planning settings, and
-// the rows it creates in them. An approved Interruption, regional public holiday or emergency leave is saved with its
-// proposal.
+// the rows it creates in them. An approved Interruption, regional public holiday, emergency leave or Overtime is saved
+// with its proposal.
 export interface WriteTables {
   obt_job: JobRow;
   obt_plannedallocation: PlannedAllocationRow;
   obt_leave: LeaveRow;
   obt_interruption: InterruptionRow;
   obt_publicholiday: PublicHolidayRow;
+  obt_overtimeapproval: OvertimeApprovalRow;
   obt_reflowproposal: ReflowProposalRow;
   obt_planningsettings: PlanningSettingsRow;
 }
@@ -232,6 +260,10 @@ export const LOOKUPS: { [T in WriteTable]: Record<string, { navigation: string; 
     _obt_designer_value: { navigation: 'obt_Designer', entitySet: 'obt_designers' },
   },
   obt_publicholiday: {},
+  obt_overtimeapproval: {
+    _obt_designer_value: { navigation: 'obt_Designer', entitySet: 'obt_designers' },
+    _obt_job_value: { navigation: 'obt_Job', entitySet: 'obt_jobs' },
+  },
   obt_reflowproposal: {},
   obt_planningsettings: {},
 };
@@ -242,6 +274,7 @@ export const ENTITY_SETS: { [T in WriteTable]: string } = {
   obt_leave: 'obt_leaves',
   obt_interruption: 'obt_interruptions',
   obt_publicholiday: 'obt_publicholidaies', // as Dataverse pluralises a name ending in y; check against the solution
+  obt_overtimeapproval: 'obt_overtimeapprovals',
   obt_reflowproposal: 'obt_reflowproposals',
   obt_planningsettings: 'obt_planningsettingses',
 };

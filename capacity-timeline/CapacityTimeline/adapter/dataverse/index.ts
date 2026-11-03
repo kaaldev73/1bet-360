@@ -1,8 +1,8 @@
 // The Dataverse adapter: turns ONEBET 360 rows into the engine's Schedule, and a Schedule back into rows.
 // It holds no planning rules: it reads the plan the Lead last approved and never re-plans it.
 
-import { defaultSettings } from '../../engine';
-import type { Allocation, Change, Day, Designer, Job, JobStatus, PlanningSettings, Schedule } from '../../engine';
+import { defaultSettings, overtimeOf } from '../../engine';
+import type { Allocation, Change, Day, Designer, Job, JobStatus, Overtime, PlanningSettings, Schedule } from '../../engine';
 import type { Confirmation, ScheduleAdapter } from '../index';
 import { dateOfDay, dayOfDate, isWorkingDate, windowDays } from './calendar';
 import type { PlanningWindow } from './calendar';
@@ -10,7 +10,9 @@ import {
   ALLOCATION_KIND, DIVISION, JOB_STATUS, PRIORITY, PROPOSAL_DECISION, PROPOSAL_KIND, QC_SIZE, QC_WHEN, REASSIGN_SCOPE, REWORK,
   SPLIT_STEP, TABLES,
 } from './schema';
-import type { JobRow, PlannedAllocationRow, PlanningSettingsRow, ReflowProposalRow, Rows, RowStore, RowWrite } from './schema';
+import type {
+  JobRow, OvertimeApprovalRow, PlannedAllocationRow, PlanningSettingsRow, ReflowProposalRow, Rows, RowStore, RowWrite,
+} from './schema';
 
 export type { PlanningWindow } from './calendar';
 export type { RowSink, RowSource, RowStore } from './schema';
@@ -53,11 +55,12 @@ export function dataverseAdapter(store: RowStore, window: PlanningWindow, option
     },
 
     // Writes an approved proposal in one commit: the Interruption, holiday or emergency leave it was built for, its
-    // new Jobs, the new Designer or Reviewer of each Job it reassigns or reviews differently, the Critical or Held
-    // flags emergency leave sets, the status, remaining hours and Rework of a Job reaching peer review QC or getting
-    // Rework, the planned allocations that moved, and the audit record. Of each changed Job's stored pieces, only those that differ from the proposal are deleted, and only
-    // the proposal's new pieces are created. If a changed Job's stored pieces are no longer the ones the proposal started
-    // from, someone else has changed the plan since, and nothing is written.
+    // new Jobs, the Overtime approved with it, the new Designer or Reviewer of each Job it reassigns or reviews
+    // differently, the Critical or Held flags emergency leave sets, the status, remaining hours and Rework of a Job
+    // reaching peer review QC or getting Rework, the planned allocations that moved, and the audit record. Of each
+    // changed Job's stored pieces, only those that differ from the proposal are deleted, and only the proposal's new
+    // pieces are created. If a changed Job's stored pieces are no longer the ones the proposal started from, someone
+    // else has changed the plan since, and nothing is written.
     async confirm(confirmation) {
       const { proposal } = confirmation;
       const [stored, skills, jobRows] = await Promise.all([
@@ -112,6 +115,8 @@ export function dataverseAdapter(store: RowStore, window: PlanningWindow, option
           changed.add(a.designerId);
         });
       }
+      // After the new Jobs, which an approval may be for.
+      for (const o of overtimeOf(confirmation.change)) writes.push({ table: 'obt_overtimeapproval', row: overtimeRow(o, window, newId()) });
       writes.push({ table: 'obt_reflowproposal', row: proposalRow(confirmation, window, newId(), 'approved', [...changed].sort()) });
       await store.commit(writes);
     },
@@ -277,15 +282,24 @@ function rowsToSchedule(rows: Rows, window: PlanningWindow): Schedule {
     if (day !== null) holidays[r.obt_office] = [...(holidays[r.obt_office] ?? []), day];
   }
 
-  const interruptions: Schedule['interruptions'] = {};
-  for (const r of rows.obt_interruption) {
+  const interruptions = hoursByDay(rows.obt_interruption, window);
+  const overtime = hoursByDay(rows.obt_overtimeapproval, window);
+
+  return { calendar: { days, holidays }, designers, jobs, leave, interruptions, overtime, allocations };
+}
+
+// Hours per Designer per working day in the window, adding up the rows for the same day.
+function hoursByDay(
+  rows: { _obt_designer_value: string; obt_date: string; obt_hours: number }[], window: PlanningWindow,
+): Record<string, Record<Day, number>> {
+  const byDesigner: Record<string, Record<Day, number>> = {};
+  for (const r of rows) {
     const day = dayInWindow(window, r.obt_date);
     if (day === null) continue;
-    const byDay = (interruptions[r._obt_designer_value] ??= {});
+    const byDay = (byDesigner[r._obt_designer_value] ??= {});
     byDay[day] = (byDay[day] ?? 0) + r.obt_hours;
   }
-
-  return { calendar: { days, holidays }, designers, jobs, leave, interruptions, allocations };
+  return byDesigner;
 }
 
 // The rows that load back as this Schedule. Row ids are the Schedule's own ids, so seed data built
@@ -330,6 +344,19 @@ export function scheduleToRows(s: Schedule, window: PlanningWindow): Rows {
         obt_date: date(Number(day)),
         obt_hours: hours,
       }))),
+    // Approvals are loaded as hours per day, so the Jobs they were for aren't kept.
+    obt_overtimeapproval: Object.entries(s.overtime).flatMap(([designerId, byDay]) =>
+      Object.entries(byDay).map(([day, hours]) => overtimeRow({ designerId, day: Number(day), hours }, window, `${designerId}-${day}`))),
+  };
+}
+
+function overtimeRow(o: Overtime, window: PlanningWindow, id: string): OvertimeApprovalRow {
+  return {
+    obt_overtimeapprovalid: id,
+    _obt_designer_value: o.designerId,
+    obt_date: dateOfDay(window, o.day),
+    obt_hours: o.hours,
+    _obt_job_value: o.jobId ?? null,
   };
 }
 
@@ -391,7 +418,8 @@ function proposalRow(
     `"${title(c.jobId)}": ${c.before === null ? 'new' : describe(c.before)} → ${describe(c.after)}`);
   return {
     obt_reflowproposalid: id,
-    obt_name: changeName(change, s, window).slice(0, NAME_LENGTH),
+    obt_name: (changeName(change, s, window) + (change.type !== 'overtime' && change.overtime?.length ? ', with Overtime' : ''))
+      .slice(0, NAME_LENGTH),
     obt_kind: PROPOSAL_KIND[proposal.kind],
     obt_decision: PROPOSAL_DECISION[decision],
     obt_change: JSON.stringify(change),
@@ -413,6 +441,10 @@ function changeName(change: Change, s: Schedule, window: PlanningWindow): string
     }
     case 'holiday':
       return `Public holiday: ${change.office} office on ${dateOfDay(window, change.day)}`;
+    case 'overtime': {
+      const name = s.designers.find((d) => d.id === change.designerId)?.name ?? change.designerId;
+      return `Overtime: ${name}, ${change.hours}h on ${dateOfDay(window, change.day)}`;
+    }
     case 'change-reviewer': {
       const title = s.jobs.find((j) => j.id === change.jobId)?.title ?? change.jobId;
       const name = s.designers.find((d) => d.id === change.reviewerId)?.name ?? change.reviewerId;
@@ -457,6 +489,7 @@ function changeRows(change: Change, window: PlanningWindow, newId: () => string)
     case 'change-reviewer':
     case 'peer-review':
     case 'rework':
+    case 'overtime': // with the rest of the Overtime approved, after the new Jobs
       return [];
     case 'interruption':
       return [{

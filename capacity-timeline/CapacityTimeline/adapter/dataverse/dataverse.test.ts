@@ -91,6 +91,7 @@ describe('Dataverse adapter', () => {
       }],
       leave: {},
       interruptions: {},
+      overtime: {},
       allocations: [{ jobId: 'J1', designerId: 'asha', day: 1, hours: 6, kind: 'production' }],
     });
   });
@@ -121,6 +122,26 @@ describe('Dataverse adapter', () => {
     expect(s.leave).toEqual({ asha: [0, 1], ben: [4] });
     expect(s.calendar.holidays).toEqual({ South: [2] });
     expect(s.interruptions).toEqual({ ben: { 3: 2.5 } });
+  });
+
+  it('adds up approved Overtime per Designer per working day inside the window', async () => {
+    const overtime = (id: string, designer: string, date: string, hours: number, job: string | null = null) => ({
+      obt_overtimeapprovalid: id, _obt_designer_value: designer, obt_date: date, obt_hours: hours, _obt_job_value: job,
+    });
+    const source = fakeDataverse({
+      obt_designer: [designerRow('asha'), designerRow('ben')],
+      obt_overtimeapproval: [
+        overtime('o1', 'asha', '2026-11-05', 2, 'J1'),
+        overtime('o2', 'asha', '2026-11-05T00:00:00Z', 0.5),
+        overtime('o3', 'ben', '2026-11-02', 1),
+        overtime('o4', 'ben', '2026-11-07', 3), // Saturday
+        overtime('o5', 'ben', '2026-11-13', 3), // after the window
+      ],
+    });
+
+    const s = await adapterOver(source, window).load();
+
+    expect(s.overtime).toEqual({ asha: { 3: 2.5 }, ben: { 0: 1 } });
   });
 
   it('counts deadlines in working days from the window start, even outside the window', async () => {
@@ -372,12 +393,13 @@ describe('Dataverse adapter', () => {
       expect(seeded.allocations.filter((a) => a.kind === 'qc')).toHaveLength(23);
     });
 
-    it('keeps leave across a weekend, Interruptions, deadlines beyond the window, and the stored plan', async () => {
+    it('keeps leave across a weekend, Interruptions, Overtime, deadlines beyond the window, and the stored plan', async () => {
       const s = await fixtureAdapter().load();
       const changed = {
         ...s,
         leave: { asha: [4, 5, 6], dev: [14] }, // Fri to Tue across a weekend, and the last day
         interruptions: { ben: { 0: 1.5, 3: 2 } },
+        overtime: { asha: { 3: 2 }, ben: { 0: 1, 7: 0.5 } },
         jobs: s.jobs.map((j) => (j.id === 'J20' ? { ...j, deadline: 17 } : j)),
         allocations: s.allocations.map((a, i) => (i === 0 ? { ...a, hours: a.hours - 0.5 } : a)),
       };
@@ -418,7 +440,7 @@ describe('Dataverse adapter', () => {
           jobRow('J1', 'asha', { obt_helduntil: '2026-11-02', obt_renegotiate: true }),
           jobRow('J2', 'asha', { obt_helduntil: '2026-11-03', obt_renegotiate: true }),
         ],
-        obt_plannedallocation: [], obt_leave: [], obt_publicholiday: [], obt_interruption: [],
+        obt_plannedallocation: [], obt_leave: [], obt_publicholiday: [], obt_interruption: [], obt_overtimeapproval: [],
       };
 
       const jobs = (await load(rows)).jobs;
@@ -731,6 +753,67 @@ describe('Dataverse adapter', () => {
         obt_name: 'Public holiday: North office on 2026-11-02',
       });
       expect(byPiece(await adapter.load())).toEqual(byPiece(proposal.schedule));
+    });
+
+    // The engine's walkthrough "overtime": the board pack stays with Asha, and 2h Overtime on Thu 5 puts it on time.
+    const boardPack = (): Change => ({
+      type: 'urgent-job',
+      job: {
+        id: 'U3', title: 'Board pack', designerId: 'asha', reviewerId: 'chitra', skill: 'print',
+        estimatedHours: 16, remainingHours: 16, deadline: 4, status: 'accepted',
+      },
+      overtime: [{ designerId: 'asha', day: 3, hours: 2, jobId: 'U3' }],
+    });
+    const reshuffleOnly: PlanningSettings = { ...defaultSettings, scope: 'designer' };
+
+    it('approves Overtime alongside an urgent Job: the Job, then its Overtime approval, and the moved pieces, in one commit', async () => {
+      const { store, adapter } = seeded();
+      const change = boardPack();
+      const proposal = proposeReflow(await adapter.load(), change, reshuffleOnly);
+      expect(proposal.kind).toBe('reflow');
+
+      await adapter.confirm({ change, proposal });
+
+      expect(store.commits).toHaveLength(1);
+      const tables = creates(store.commits[0]).map((w) => w.table);
+      expect(tables.indexOf('obt_job')).toBeLessThan(tables.indexOf('obt_overtimeapproval'));
+      expect(creates(store.commits[0]).filter((w) => w.table === 'obt_overtimeapproval')).toEqual([{
+        table: 'obt_overtimeapproval',
+        row: {
+          obt_overtimeapprovalid: expect.any(String), _obt_designer_value: 'asha', obt_date: '2026-11-05', obt_hours: 2, _obt_job_value: 'U3',
+        },
+      }]);
+      expect(creates(store.commits[0]).find((w) => w.table === 'obt_reflowproposal')!.row).toMatchObject({
+        obt_name: 'Urgent Job "Board pack", with Overtime',
+      });
+      expect(byPiece(await adapter.load())).toEqual(byPiece(proposal.schedule));
+    });
+
+    it('approves Overtime on its own: the Overtime approval and the moved pieces, in one commit', async () => {
+      const { store, adapter } = seeded();
+      const change: Change = { type: 'overtime', designerId: 'asha', day: 1, hours: 1.5 };
+      const proposal = proposeReflow(await adapter.load(), change, defaultSettings);
+
+      await adapter.confirm({ change, proposal });
+
+      expect(store.commits).toHaveLength(1);
+      expect(creates(store.commits[0]).filter((w) => w.table === 'obt_overtimeapproval').map((w) => w.row)).toEqual([{
+        obt_overtimeapprovalid: expect.any(String), _obt_designer_value: 'asha', obt_date: '2026-11-03', obt_hours: 1.5, _obt_job_value: null,
+      }]);
+      expect(creates(store.commits[0]).find((w) => w.table === 'obt_reflowproposal')!.row).toMatchObject({
+        obt_name: 'Overtime: Asha, 1.5h on 2026-11-03',
+      });
+      expect(byPiece(await adapter.load())).toEqual(byPiece(proposal.schedule));
+    });
+
+    it('records rejected Overtime without saving the approval', async () => {
+      const { store, adapter } = seeded();
+      const change = boardPack();
+      const proposal = proposeReflow(await adapter.load(), change, reshuffleOnly);
+
+      await adapter.reject({ change, proposal });
+
+      expect(store.commits[0].map((w) => w.table)).toEqual(['obt_reflowproposal']);
     });
 
     it('records a rejected Interruption without saving the Interruption', async () => {

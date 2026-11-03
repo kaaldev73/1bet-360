@@ -1,8 +1,8 @@
 import * as React from 'react';
 import type { Confirmation, ScheduleAdapter } from '../adapter';
-import { capacityOf, jobsAffectedByLeave, outcomesOf, proposeReflow, qcBlockHours, suggestLeaveDecision, utilization } from '../engine';
+import { capacityOf, isWorking, jobsAffectedByLeave, outcomesOf, proposeReflow, qcBlockHours, suggestLeaveDecision, utilization } from '../engine';
 import type {
-  Allocation, AtRiskReason, Change, Day, Designer, Job, JobOutcome, LeaveDecisionKind, PlanningSettings, Schedule,
+  Allocation, AtRiskReason, Change, Day, Designer, Job, JobOutcome, LeaveDecisionKind, Overtime, PlanningSettings, Schedule,
 } from '../engine';
 
 // Renders the schedule and proposals, and collects changes from the Lead. Every number shown comes from
@@ -73,6 +73,8 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
   };
   // A Reviewer change joins the pending change if there is one, so the proposal is built again with it.
   const changeReviewer = (jobId: string, reviewerId: string) => propose(withReviewer(pending?.change ?? null, jobId, reviewerId));
+  // So does Overtime the Lead approves.
+  const approveOvertime = (overtime: Overtime) => propose(withOvertime(pending?.change ?? null, overtime));
   // Overriding a leave decision builds the leave's proposal again with it.
   const decideLeave = (jobId: string, decision: LeaveDecisionKind) => {
     if (pending?.change.type !== 'leave') return;
@@ -116,7 +118,10 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
             </>
           )}
           {!adding && (
-            <button type="button" onClick={() => setAdding('change-reviewer')} disabled={saving}>Change a Reviewer</button>
+            <>
+              <button type="button" onClick={() => setAdding('change-reviewer')} disabled={saving}>Change a Reviewer</button>
+              <button type="button" onClick={() => setAdding('overtime')} disabled={saving}>Approve Overtime</button>
+            </>
           )}
           <button type="button" onClick={() => setEditingSettings(true)} disabled={saving}>Planning settings</button>
         </div>
@@ -158,6 +163,15 @@ export function Timeline({ adapter, division }: TimelineProps): React.ReactEleme
           division={division}
           alongside={!!pending}
           onChange={changeReviewer}
+          onCancel={() => setAdding(null)}
+        />
+      )}
+      {adding === 'overtime' && (
+        <OvertimeForm
+          schedule={pending ? pending.proposal.schedule : schedule}
+          division={division}
+          alongside={!!pending}
+          onApprove={approveOvertime}
           onCancel={() => setAdding(null)}
         />
       )}
@@ -563,6 +577,77 @@ function ReviewerForm({ schedule, division, alongside, onChange, onCancel }: Rev
   );
 }
 
+interface OvertimeFormProps {
+  schedule: Schedule; // the pending proposal's, when there is one, so a Job it adds can be chosen
+  division?: string;
+  alongside: boolean; // a proposal is pending, and the Overtime joins it
+  onApprove: (overtime: Overtime) => void;
+  onCancel: () => void;
+}
+
+// Overtime hours for a Designer on a day they're working, for one of their Jobs where the Lead says which. No caps.
+function OvertimeForm({ schedule, division, alongside, onApprove, onCancel }: OvertimeFormProps): React.ReactElement {
+  const [designerId, setDesignerId] = React.useState('');
+  const [day, setDay] = React.useState('');
+  const [entered, setEntered] = React.useState('');
+  const [jobId, setJobId] = React.useState('');
+  const designers = schedule.designers.filter((d) => !division || d.division === division);
+  const shown = designers.length ? designers : schedule.designers;
+  const designer = shown.find((d) => d.id === designerId);
+  const working = designer ? schedule.calendar.days.flatMap((iso, d) => (isWorking(schedule, designer.id, d) ? [[iso, d] as const] : [])) : [];
+  const jobs = designer ? schedule.jobs.filter((j) => j.designerId === designer.id && j.remainingHours > 0) : [];
+  const overtimeHours = Number(entered);
+  const valid = !!designer && day !== '' && overtimeHours > 0;
+
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (valid) onApprove({ designerId, day: Number(day), hours: overtimeHours, ...(jobId && { jobId }) });
+  };
+
+  return (
+    <form className="ct-panel ct-form" onSubmit={submit}>
+      <h3>Approve Overtime</h3>
+      {alongside && <p>The Overtime joins the pending proposal, which is built again with it.</p>}
+      <p>Overtime adds to the day&apos;s capacity for planning. Pay uses the Overtime the Designer logs in their Time entry.</p>
+      <label>
+        Designer{' '}
+        <select value={designerId} onChange={(e) => { setDesignerId(e.target.value); setDay(''); setJobId(''); }}>
+          <option value="">Choose…</option>
+          {shown.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+        </select>
+      </label>
+      <label>
+        Day{' '}
+        <select value={day} onChange={(e) => setDay(e.target.value)} disabled={!designer}>
+          <option value="">Choose…</option>
+          {working.map(([iso, d]) => <option key={iso} value={d}>{dayLabel(iso)}</option>)}
+        </select>
+      </label>
+      <label>
+        Overtime hours{' '}
+        <input type="number" min={0.25} step={0.25} value={entered} onChange={(e) => setEntered(e.target.value)} />
+      </label>
+      <label>
+        For Job{' '}
+        <select value={jobId} onChange={(e) => setJobId(e.target.value)} disabled={!designer}>
+          <option value="">Not saying</option>
+          {jobs.map((j) => <option key={j.id} value={j.id}>{j.title}</option>)}
+        </select>
+      </label>
+      <div className="ct-actions">
+        <button type="submit" disabled={!valid}>Check the plan</button>
+        <button type="button" onClick={onCancel}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
+// Overtime on its own, or joined to the pending change.
+function withOvertime(pending: Change | null, overtime: Overtime): Change {
+  if (!pending) return { type: 'overtime', ...overtime };
+  return { ...pending, overtime: [...(pending.overtime ?? []), overtime] };
+}
+
 // A Reviewer change on its own, or joined to the pending change.
 function withReviewer(pending: Change | null, jobId: string, reviewerId: string): Change {
   if (!pending) return { type: 'change-reviewer', jobId, reviewerId };
@@ -707,6 +792,12 @@ function ProposalPanel(props: ProposalPanelProps): React.ReactElement {
       <ul className="ct-notes">
         {proposal.notes.map((note) => <li key={note}>{note}</li>)}
       </ul>
+      {Object.keys(proposal.overtimeTotals).length > 0 && (
+        <div className="ct-overtime-totals">
+          Approved Overtime in this plan:{' '}
+          {Object.entries(proposal.overtimeTotals).map(([id, h]) => `${designerName(s, id)} ${hours(h)}`).join(', ')}
+        </div>
+      )}
       {proposal.pulledIn.length > 0 && (
         <div>
           Also re-planned, to keep Jobs on time:
@@ -936,10 +1027,15 @@ function DayCell({ schedule, settings, designer, day, jobs, outcomes, hoveredJob
   }
 
   const interruption = schedule.interruptions[designer.id]?.[day];
+  const overtime = schedule.overtime[designer.id]?.[day] ?? 0;
+  const notes = [];
+  if (interruption) notes.push(`${hours(interruption)} lost to Interruptions`);
+  if (overtime > 0) notes.push(`${hours(overtime)} approved Overtime`);
   return (
-    <td className="ct-day">
-      <div className="ct-capacity" title={interruption ? `${hours(interruption)} lost to Interruptions` : undefined}>
-        {hours(planned)} / {hours(capacity)}
+    <td className={overtime > 0 ? 'ct-day ct-day-overtime' : 'ct-day'}>
+      <div className="ct-capacity" title={notes.length ? notes.join('; ') : undefined}>
+        {hours(planned)} / {hours(capacity - overtime)}
+        {overtime > 0 && <span className="ct-overtime"> + {hours(overtime)} Overtime</span>}
       </div>
       {pieces.map((a) => {
         const job = jobs.get(a.jobId)!;

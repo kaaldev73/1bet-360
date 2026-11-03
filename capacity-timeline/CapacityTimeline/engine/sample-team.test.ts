@@ -636,6 +636,71 @@ describe('peer review QC and Rework on the sample team', () => {
   });
 });
 
+// The prototype's walkthrough "overtime", re-run with touched-only ripple: the board pack has to stay with Asha.
+describe('Overtime on the sample team', () => {
+  const current = () => replan(sampleTeam()).schedule;
+  const boardPack = urgentJob('U3', 'Board pack', 'asha', 'chitra', 'print', 16, 4);
+  const reshuffleOnly: PlanningSettings = { ...defaultSettings, scope: 'designer' };
+  const thursday = { designerId: 'asha', day: 3, hours: 2, jobId: 'U3' };
+
+  it('overtime: 2h Overtime on Thu 5 puts the board pack on time, and Asha\'s total is 2h', () => {
+    const before = current();
+    const without = addUrgent(before, boardPack, reshuffleOnly);
+    expect(atRiskOf(without)).toEqual([['U3', ['production-late', 'qc-late']]]);
+    expect(without.overtimeTotals).toEqual({});
+
+    const p = proposeReflow(before, { type: 'urgent-job', job: boardPack, overtime: [thursday] }, reshuffleOnly);
+
+    expect(p.kind).toBe('reflow');
+    expect(atRiskOf(p)).toEqual([]);
+    expect(p.overtimeTotals).toEqual({ asha: 2 });
+    expect(p.schedule.overtime).toEqual({ asha: { 3: 2 } });
+    // Asha's Thursday holds 9h, and the board pack finishes on its Friday deadline.
+    const thursdayHours = p.schedule.allocations.filter((a) => a.designerId === 'asha' && a.day === 3).reduce((t, a) => t + a.hours, 0);
+    expect(thursdayHours).toBe(9);
+    expect(p.outcomes.find((o) => o.jobId === 'U3')!.finish).toBe(4);
+    expect(planOf(p, 'chitra').filter((line) => line.includes('U3'))).toEqual(['d4 U3 QC 2.5h']);
+    // As in the prototype, Chitra makes room for the QC block on Friday, and Dev is suggested instead.
+    expect(p.pulledIn).toEqual([{ designerId: 'chitra', forJobs: ['U3'] }]);
+    expect(p.reviewerSuggestions).toEqual([{ jobId: 'U3', from: 'chitra', to: 'dev', qcFinish: 4 }]);
+    expect(p.notes[0]).toBe('Asha has 2h Overtime approved on 2026-11-05, for "Board pack". It is for planning: '
+      + 'Asha is paid for the Overtime logged in Time entries.');
+  });
+
+  it('Overtime on its own re-plans only that Designer\'s days to use it, and totals it', () => {
+    const before = current();
+
+    const p = proposeReflow(before, { type: 'overtime', designerId: 'asha', day: 1, hours: 1.5 }, defaultSettings);
+
+    expect(p.kind).toBe('reflow');
+    expect(p.overtimeTotals).toEqual({ asha: 1.5 });
+    // Asha's Tuesday holds 8.5h, and only her own Jobs and the QC blocks on her row move.
+    const tuesday = p.schedule.allocations.filter((a) => a.designerId === 'asha' && a.day === 1).reduce((t, a) => t + a.hours, 0);
+    expect(tuesday).toBe(8.5);
+    const others = (s: Schedule) => s.allocations
+      .filter((a) => a.designerId !== 'asha' && s.jobs.find((j) => j.id === a.jobId)!.designerId !== 'asha')
+      .map((a) => `${a.designerId} d${a.day} ${a.jobId} ${a.kind} ${a.hours}h`)
+      .sort();
+    expect(others(p.schedule)).toEqual(others(before));
+    expect(p.pulledIn).toEqual([]);
+    expect(p.notes).toEqual([
+      'Asha has 1.5h Overtime approved on 2026-11-03. It is for planning: Asha is paid for the Overtime logged in Time entries.',
+      'This reflow re-plans Asha\'s days to use the Overtime. Everyone else\'s own work stays where it is.',
+      'Ben\'s own work doesn\'t move. The QC block for "Brand refresh brochure" goes into Ben\'s free time.',
+      'Chitra\'s own work doesn\'t move. The QC blocks for "Annual report spreads" and "Sustainability report" go into '
+        + 'Chitra\'s free time.',
+    ]);
+  });
+
+  it('totals Overtime approved earlier along with the new, per Designer', () => {
+    const before = { ...current(), overtime: { asha: { 3: 2 }, ben: { 0: 1 } } };
+
+    const p = proposeReflow(before, { type: 'overtime', designerId: 'asha', day: 4, hours: 1 }, defaultSettings);
+
+    expect(p.overtimeTotals).toEqual({ asha: 3, ben: 1 });
+  });
+});
+
 describe('less capacity on the sample team', () => {
   const current = () => replan(sampleTeam()).schedule;
   const benInterrupted = (settings: PlanningSettings = defaultSettings) =>
@@ -704,13 +769,17 @@ describe('less capacity on the sample team', () => {
 
 const atRiskOf = (p: Proposal) => p.outcomes.filter((o) => o.atRisk).map((o) => [o.jobId, o.reasons.map((r) => r.kind)]);
 
-describe('planning invariants: less capacity on the sample team', () => {
+describe('planning invariants: capacity changes on the sample team', () => {
   const changes: [string, Change, (s: Schedule) => string[]][] = [
     ['an Interruption on Ben\'s full Monday', { type: 'interruption', designerId: 'ben', day: 0, hours: 1.5 }, () => ['ben']],
     ['Asha losing most of Wednesday', { type: 'interruption', designerId: 'asha', day: 2, hours: 6 }, () => ['asha']],
     ['Chitra losing a whole day', { type: 'interruption', designerId: 'chitra', day: 1, hours: 6 }, () => ['chitra']],
     ['a North holiday on Monday', { type: 'holiday', office: 'North', day: 0 }, (s) => inOffice(s, 'North')],
     ['a South holiday on Thursday', { type: 'holiday', office: 'South', day: 3 }, (s) => inOffice(s, 'South')],
+    ['Overtime for Asha on Tuesday', { type: 'overtime', designerId: 'asha', day: 1, hours: 2 }, () => ['asha']],
+    ['Ben\'s Interruption, with Overtime for Chitra', {
+      type: 'interruption', designerId: 'ben', day: 0, hours: 1.5, overtime: [{ designerId: 'chitra', day: 2, hours: 1 }],
+    }, () => ['ben', 'chitra']],
   ];
   const inOffice = (s: Schedule, office: string) => s.designers.filter((d) => d.office === office).map((d) => d.id);
   describe.each(settingsCases)('%s', (_label, settings) => {
@@ -879,10 +948,11 @@ describe('planning invariants: peer review QC and Rework on the sample team', ()
 // Each variant of the team, under each split granularity and contiguity, must keep the planning rules.
 const variants: [string, () => Schedule][] = [
   ['as given', sampleTeam],
-  ['with leave and Interruptions', () => ({
+  ['with leave, Interruptions and Overtime', () => ({
     ...sampleTeam(),
     leave: { asha: [1, 2, 3], hana: [0] },
     interruptions: { ben: { 0: 2.5, 1: 1 }, chitra: { 2: 0.75 } },
+    overtime: { asha: { 4: 2 }, ben: { 1: 1.5 }, chitra: { 0: 0.5 } },
   })],
   ['with an overloaded Global Division', () => {
     const s = sampleTeam();
@@ -897,7 +967,7 @@ const splits: [string, PlanningSettings][] = ([0.5, 1, 0] as const).flatMap((ste
 const rawCapacity = (s: Schedule, designerId: string, day: number): number => {
   const designer = s.designers.find((x) => x.id === designerId)!;
   const closed = (s.leave[designerId] ?? []).includes(day) || (s.calendar.holidays[designer.office] ?? []).includes(day);
-  return closed ? 0 : designer.productionCapacity - (s.interruptions[designerId]?.[day] ?? 0);
+  return closed ? 0 : designer.productionCapacity - (s.interruptions[designerId]?.[day] ?? 0) + (s.overtime[designerId]?.[day] ?? 0);
 };
 
 // Under "must be contiguous", a Job's production, and its QC block, has a piece on every day from its first to its

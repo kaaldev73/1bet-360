@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  capacityOf, defaultSettings, jobsAffectedByLeave, outcomesOf, proposeReflow, qcBlockHours, suggestLeaveDecision, utilization,
+  capacityOf, defaultSettings, jobsAffectedByLeave, outcomesOf, overtimeTotals, proposeReflow, qcBlockHours, suggestLeaveDecision,
+  utilization,
 } from './index';
 import type { Change, Designer, Job, PlanningSettings, Proposal, Schedule } from './index';
 
@@ -19,7 +20,7 @@ const schedule = (designers: Designer[], jobs: Job[], more: Partial<Schedule> = 
   designers: jobs.some((j) => j.reviewerId === 'reviewer') && !designers.some((d) => d.id === 'reviewer')
     ? [...designers, designer('reviewer', { division: 'M&A', office: 'Elsewhere' })]
     : designers,
-  jobs, leave: {}, interruptions: {}, allocations: [], ...more,
+  jobs, leave: {}, interruptions: {}, overtime: {}, allocations: [], ...more,
 });
 
 const replan = (s: Schedule): Proposal => proposeReflow(s, { type: 'replan' }, defaultSettings);
@@ -999,6 +1000,124 @@ describe('capacityOf', () => {
     expect(capacityOf(s, 'asha', 2)).toBe(0);
     expect(capacityOf(s, 'asha', 3)).toBe(0);
     expect(capacityOf(s, 'asha', 4)).toBe(6);
+  });
+
+  it('adds approved Overtime on top of what Interruptions leave, but not on a day the Designer is away', () => {
+    const extended = { ...s, overtime: { asha: { 0: 2, 1: 1.5, 2: 3 } } };
+
+    expect(capacityOf(extended, 'asha', 0)).toBe(6.5);
+    expect(capacityOf(extended, 'asha', 1)).toBe(7.5);
+    expect(capacityOf(extended, 'asha', 2)).toBe(0);
+  });
+});
+
+describe('Overtime', () => {
+  // Asha has an 8h J1 due Tuesday: 7h on Monday, 1h on Tuesday. Ben has nothing.
+  const current = () => replan(schedule([designer('asha'), designer('ben')], [job('J1', 'asha', 8, 1)])).schedule;
+  const overtime = (o: { designerId?: string; day?: number; hours?: number; jobId?: string } = {}) =>
+    ({ designerId: 'asha', day: 0, hours: 1, ...o });
+
+  it('on its own is a reflow that re-plans the Designer\'s days to use it', () => {
+    const p = proposeReflow(current(), { type: 'overtime', ...overtime({ jobId: 'J1' }) }, defaultSettings);
+
+    expect(p.kind).toBe('reflow');
+    expect(plan(p)).toEqual(['asha d0 J1 8h', 'reviewer d0 J1 QC 1.5h']);
+    expect(p.schedule.overtime).toEqual({ asha: { 0: 1 } });
+    expect(p.overtimeTotals).toEqual({ asha: 1 });
+    expect(p.notes).toEqual([
+      'asha has 1h Overtime approved on 2026-11-02, for "J1". It is for planning: asha is paid for the Overtime logged in Time entries.',
+      'This reflow re-plans asha\'s days to use the Overtime. Everyone else\'s own work stays where it is.',
+      'reviewer\'s own work doesn\'t move. The QC block for "J1" goes into reviewer\'s free time.',
+    ]);
+  });
+
+  it('adds to Overtime already approved on that day', () => {
+    const before = { ...current(), overtime: { asha: { 0: 0.5 }, ben: { 2: 1 } } };
+
+    const p = proposeReflow(before, { type: 'overtime', ...overtime() }, defaultSettings);
+
+    expect(p.schedule.overtime).toEqual({ asha: { 0: 1.5 }, ben: { 2: 1 } });
+    expect(p.overtimeTotals).toEqual({ asha: 1.5, ben: 1 });
+    expect(before.overtime).toEqual({ asha: { 0: 0.5 }, ben: { 2: 1 } });
+  });
+
+  it('alongside an urgent Job is free time the Job can fit into', () => {
+    // Ben's 9h urgent Job, due Monday, only fits with 2h Overtime.
+    const urgent = job('U1', 'ben', 9, 0);
+    const before = current();
+    expect(proposeReflow(before, { type: 'urgent-job', job: urgent }, defaultSettings).kind).toBe('reflow');
+
+    const p = proposeReflow(before, { type: 'urgent-job', job: urgent, overtime: [overtime({ designerId: 'ben', hours: 2 })] }, defaultSettings);
+
+    expect(p.kind).toBe('fits');
+    expect(plan(p).filter((line) => line.startsWith('ben'))).toEqual(['ben d0 U1 9h']);
+    expect(p.overtimeTotals).toEqual({ ben: 2 });
+  });
+
+  it('alongside a reflow touches its Designer too, and says so', () => {
+    // An Interruption on Ben's day, with Overtime for Asha, who gets to finish J1 on Monday.
+    const before = replan(schedule(
+      [designer('asha'), designer('ben')],
+      [job('J1', 'asha', 8, 1), job('B1', 'ben', 7, 4, { reviewerId: 'asha' })],
+    )).schedule;
+
+    const p = proposeReflow(before, { type: 'interruption', designerId: 'ben', day: 0, hours: 2, overtime: [overtime()] }, defaultSettings);
+
+    expect(p.kind).toBe('reflow');
+    expect(plan(p).filter((line) => line.includes('J1') && !line.includes('QC'))).toEqual(['asha d0 J1 8h']);
+    expect(p.notes.slice(0, 3)).toEqual([
+      'asha has 1h Overtime approved on 2026-11-02. It is for planning: asha is paid for the Overtime logged in Time entries.',
+      'ben\'s 2h Interruption on 2026-11-02 leaves less time than is planned that day, so this reflow re-plans ben\'s days. '
+        + 'Everyone else\'s own work stays where it is.',
+      'asha\'s days are re-planned too, to use the Overtime.',
+    ]);
+  });
+
+  it('has no caps', () => {
+    const p = proposeReflow(current(), { type: 'overtime', ...overtime({ hours: 10 }) }, defaultSettings);
+
+    expect(p.overtimeTotals).toEqual({ asha: 10 });
+  });
+
+  it('is never suggested: an At-risk Job stays At-risk until the Lead approves some', () => {
+    const p = proposeReflow(current(), { type: 'urgent-job', job: job('U1', 'asha', 7, 0) }, { ...defaultSettings, scope: 'designer' });
+
+    expect(p.outcomes.some((o) => o.atRisk)).toBe(true);
+    expect(p.overtimeTotals).toEqual({});
+    expect(p.notes.join(' ')).not.toContain('Overtime');
+  });
+
+  it('is refused for an unknown Designer or Job, a day outside the window, no hours, or a day the Designer isn\'t working', () => {
+    const before = { ...current(), leave: { asha: [3] }, calendar: { ...current().calendar, holidays: { North: [4] } } };
+    const propose = (o: Parameters<typeof overtime>[0]) => () =>
+      proposeReflow(before, { type: 'overtime', ...overtime(o) }, defaultSettings);
+
+    expect(propose({ designerId: 'nobody' })).toThrow('Unknown Designer "nobody"');
+    expect(propose({ jobId: 'nothing' })).toThrow('Unknown Job "nothing"');
+    expect(propose({ day: 9 })).toThrow('Day 9 is outside the planning window');
+    expect(propose({ hours: 0 })).toThrow('Overtime needs a positive number of hours');
+    expect(propose({ day: 3 })).toThrow('asha isn\'t working on 2026-11-05, so can\'t work Overtime then');
+    expect(propose({ day: 4 })).toThrow('asha isn\'t working on 2026-11-06, so can\'t work Overtime then');
+  });
+});
+
+describe('Overtime on a day the change closes', () => {
+  it('is refused alongside emergency leave or a holiday that covers the day, so the totals never count it', () => {
+    const before = replan(schedule([designer('asha')], [job('J1', 'asha', 8, 4)])).schedule;
+    const overtime = [{ designerId: 'asha', day: 1, hours: 2 }];
+
+    expect(() => proposeReflow(before, { type: 'leave', designerId: 'asha', from: 1, to: 2, overtime }, defaultSettings))
+      .toThrow('asha isn\'t working on 2026-11-03, so can\'t work Overtime then');
+    expect(() => proposeReflow(before, { type: 'holiday', office: 'North', day: 1, overtime }, defaultSettings))
+      .toThrow('asha isn\'t working on 2026-11-03, so can\'t work Overtime then');
+  });
+});
+
+describe('overtimeTotals', () => {
+  it('totals approved Overtime per Designer over the window, leaving out those with none', () => {
+    const s = schedule([designer('asha'), designer('ben')], [], { overtime: { asha: { 0: 2, 3: 1.5 }, ben: {} } });
+
+    expect(overtimeTotals(s)).toEqual({ asha: 3.5 });
   });
 });
 

@@ -53,7 +53,17 @@ export interface Schedule {
   jobs: Job[];
   leave: Record<string, Day[]>; // designer -> leave days
   interruptions: Record<string, Record<Day, number>>; // designer -> day -> hours lost
+  overtime: Record<string, Record<Day, number>>; // designer -> day -> Overtime hours the Lead approved
   allocations: Allocation[];
+}
+
+// Overtime hours the Lead approves for a Designer on a day, for a Job where known. Approved Overtime is for planning
+// only: pay uses the actual Overtime logged in Time entries.
+export interface Overtime {
+  designerId: string;
+  day: Day;
+  hours: number;
+  jobId?: string;
 }
 
 // The Lead's planning rules. Every proposal is built with one set, and records it.
@@ -73,18 +83,23 @@ export const defaultSettings: PlanningSettings = {
   qcWhen: 'up-front', qcSize: 'fraction', rework: 'queue',
 };
 
-// Any change can carry Reviewer changes the Lead makes alongside it. Only those Jobs' QC blocks move for them.
+// Any change can carry Reviewer changes and Overtime the Lead approves alongside it. Only those Jobs' QC blocks move
+// for Reviewer changes; Overtime re-plans its Designer's days.
 export type Change = (
   | { type: 'replan' } // plan every active Job from scratch
   | { type: 'urgent-job'; job: Job } // a new Job the Lead adds as urgent
   | { type: 'interruption'; designerId: string; day: Day; hours: number } // time a Designer lost on a day
+  | ({ type: 'overtime' } & Overtime) // Overtime the Lead approves on its own
   | { type: 'holiday'; office: string; day: Day } // a regional public holiday for every Designer in an office
   | { type: 'change-reviewer'; jobId: string; reviewerId: string } // the Lead gives a Job another Reviewer
   // A Designer's emergency leave, from and to inclusive. The Lead's decisions override the suggested ones, per Job.
   | { type: 'leave'; designerId: string; from: Day; to: Day; decisions?: Record<string, LeaveDecisionKind> }
   | { type: 'peer-review'; jobId: string } // a Job in production reaches peer review QC: its production is done
   | { type: 'rework'; jobId: string; hours: number } // a Job fails peer review QC or lead review, with this much Rework
-) & { reviewers?: Record<string, string> }; // Job id -> its new Reviewer
+) & {
+  reviewers?: Record<string, string>; // Job id -> its new Reviewer
+  overtime?: Overtime[];
+};
 
 // What happens to a Job its Designer's emergency leave affects: Critical Jobs may go to someone else, even in
 // progress; Held Jobs wait for the Designer's return, with their deadline flagged for renegotiation.
@@ -147,5 +162,6 @@ export interface Proposal {
   pulledIn: PulledIn[]; // in the order they were pulled in
   leaveDecisions: LeaveDecision[]; // emergency leave only: one per affected Job
   reviewerSuggestions: ReviewerSuggestion[]; // reflows only
+  overtimeTotals: Record<string, number>; // Designer id -> approved Overtime hours in the schedule, for those with any
   notes: string[]; // plain-English explanations for the Lead
 }

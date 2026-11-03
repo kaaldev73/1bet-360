@@ -36,3 +36,6 @@
 .ct-reassigned { font-style: italic; }
 .ct-piece-proposed { outline: 2px solid #107c10; outline-offset: -1px; }
 .ct-compare { margin-left: 12px; }
+.ct-day-overtime { background: #fff4e5; }
+.ct-overtime { color: #8a3707; font-weight: 600; }
+.ct-overtime-totals { margin-bottom: 6px; color: #8a3707; }

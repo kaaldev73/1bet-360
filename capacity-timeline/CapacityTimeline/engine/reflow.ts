@@ -1,7 +1,7 @@
-import { capacityOf } from './capacity';
+import { capacityOf, isWorking, overtimeOf, overtimeTotals } from './capacity';
 import type {
-  Allocation, AtRiskReason, Change, Day, Designer, Job, JobChange, JobOutcome, LeaveDecision, LeaveDecisionKind, PlanningSettings, Proposal,
-  PulledIn, ReviewerSuggestion, Schedule,
+  Allocation, AtRiskReason, Change, Day, Designer, Job, JobChange, JobOutcome, LeaveDecision, LeaveDecisionKind, Overtime, PlanningSettings,
+  Proposal, PulledIn, ReviewerSuggestion, Schedule,
 } from './types';
 
 const EPS = 1e-9;
@@ -10,38 +10,44 @@ const QC_STEP = 0.5; // QC blocks are sized and split in half hours, whatever th
 const CRITICAL_WITHIN = 2; // working days from the start of emergency leave to a deadline that makes a Job Critical
 
 // 'replan' re-plans every active Job from scratch. Other changes first try to fit without moving anything.
-// Reviewer changes the Lead makes alongside a change only move those Jobs' QC blocks.
+// Reviewer changes the Lead makes alongside a change only move those Jobs' QC blocks. Overtime approved alongside it
+// adds to its Designer's capacity, and a reflow re-plans their days to use it.
 // The current schedule is never modified.
 export function proposeReflow(current: Schedule, change: Change, settings: PlanningSettings): Proposal {
   const reviewers = { ...change.reviewers };
-  const review = (s: Schedule) => withReviewers(s, reviewers);
+  const overtime = overtimeOf(change);
+  const withAlongside = (s: Schedule) => withOvertime(withReviewers(s, reviewers), overtime);
   let p: Proposal;
   switch (change.type) {
     case 'replan': {
-      const next = review(current);
+      const next = withAlongside(current);
       p = proposal('reflow', current, { ...next, allocations: planAll(next, reviewerChanged(current, next), settings) }, [], settings);
       break;
     }
     case 'urgent-job':
-      p = proposeUrgentJob(current, change.job, review, settings);
+      p = proposeUrgentJob(current, change.job, withAlongside, settings);
       break;
     case 'interruption':
-      p = proposeInterruption(current, review(current), change.designerId, change.day, change.hours, settings);
+      p = proposeInterruption(current, withAlongside(current), change.designerId, change.day, change.hours, settings);
       break;
     case 'holiday':
-      p = proposeHoliday(current, review(current), change.office, change.day, settings);
+      p = proposeHoliday(current, withAlongside(current), change.office, change.day, settings);
       break;
     case 'change-reviewer':
-      p = proposeReviewerChange(current, withReviewers(review(current), { [change.jobId]: change.reviewerId }), change.jobId, settings);
+      p = proposeReviewerChange(current, withReviewers(withAlongside(current), { [change.jobId]: change.reviewerId }), change.jobId, settings);
       break;
     case 'leave':
-      p = proposeLeave(current, review(current), change, settings);
+      p = proposeLeave(current, withAlongside(current), change, settings);
       break;
     case 'peer-review':
-      p = proposePeerReview(current, review(current), change.jobId, settings);
+      p = proposePeerReview(current, withAlongside(current), change.jobId, settings);
       break;
     case 'rework':
-      p = proposeRework(current, review(current), change.jobId, change.hours, settings);
+      p = proposeRework(current, withAlongside(current), change.jobId, change.hours, settings);
+      break;
+    case 'overtime':
+      p = reflow(current, withAlongside(current), new Set(), `This reflow re-plans ${namesOf(current, new Set([change.designerId]))}'s days `
+        + 'to use the Overtime. Everyone else\'s own work stays where it is.', settings);
       break;
   }
   // The Lead's Reviewer changes alongside the change, on Jobs that were already planned.
@@ -51,7 +57,39 @@ export function proposeReflow(current: Schedule, change: Change, settings: Plann
       ? [`${namesOf(current, new Set([reviewers[id]]))} reviews "${was.title}" instead of ${namesOf(current, new Set([was.reviewerId]))}.`]
       : [];
   });
-  return { ...p, notes: [...notes, ...p.notes] };
+  const overtimeNotes = overtime.map((o) => {
+    const name = namesOf(current, new Set([o.designerId]));
+    const forJob = o.jobId === undefined ? '' : `, for "${p.schedule.jobs.find((j) => j.id === o.jobId)!.title}"`;
+    return `${name} has ${o.hours}h Overtime approved on ${current.calendar.days[o.day]}${forJob}. It is for planning: `
+      + `${name} is paid for the Overtime logged in Time entries.`;
+  });
+  // Checked once the change is made, since leave or a holiday it adds may close the day.
+  for (const o of overtime.filter((x) => !isWorking(p.schedule, x.designerId, x.day))) {
+    const name = namesOf(current, new Set([o.designerId]));
+    throw new Error(`${name} isn't working on ${current.calendar.days[o.day]}, so can't work Overtime then`);
+  }
+  return { ...p, notes: [...notes, ...overtimeNotes, ...p.notes] };
+}
+
+// The Lead approves Overtime on a Designer's working day. It adds to that day's capacity.
+function withOvertime(s: Schedule, approved: Overtime[]): Schedule {
+  if (!approved.length) return s;
+  const overtime = { ...s.overtime };
+  for (const o of approved) {
+    if (!s.designers.some((d) => d.id === o.designerId)) throw new Error(`Unknown Designer "${o.designerId}"`);
+    checkDay(s, o.day);
+    if (!(o.hours > 0)) throw new Error('Overtime needs a positive number of hours');
+    if (o.jobId !== undefined && !s.jobs.some((j) => j.id === o.jobId)) throw new Error(`Unknown Job "${o.jobId}"`);
+    const byDay = overtime[o.designerId] ?? {};
+    overtime[o.designerId] = { ...byDay, [o.day]: (byDay[o.day] ?? 0) + o.hours };
+  }
+  return { ...s, overtime };
+}
+
+// Designers with more Overtime approved in the next schedule than in the current one.
+function overtimeAdded(current: Schedule, next: Schedule): Set<string> {
+  return new Set(Object.entries(next.overtime).filter(([designerId, byDay]) =>
+    Object.entries(byDay).some(([day, hours]) => hours > (current.overtime[designerId]?.[Number(day)] ?? 0) + EPS)).map(([id]) => id));
 }
 
 // The Lead gives Jobs another Reviewer, who must have the Job's Skill and can't be its own Designer.
@@ -350,10 +388,10 @@ function overbooked(s: Schedule, allocations: Allocation[]): { designerId: strin
 // else moves, no other Job's outcome can change, so it fits when the new Job itself is on time, and so is any QC
 // block a new Reviewer takes on alongside it.
 // Otherwise it's a reflow that re-plans only the Job's Designer: see planTouched.
-function proposeUrgentJob(current: Schedule, job: Job, review: (s: Schedule) => Schedule, settings: PlanningSettings): Proposal {
+function proposeUrgentJob(current: Schedule, job: Job, withAlongside: (s: Schedule) => Schedule, settings: PlanningSettings): Proposal {
   if (current.jobs.some((j) => j.id === job.id)) throw new Error(`There is already a Job "${job.id}"`);
   if (job.reviewerId === job.designerId) throw new Error('A Job\'s Reviewer can\'t be its own Designer');
-  const withJob = review({ ...current, jobs: [...current.jobs, { ...job, urgent: true }] });
+  const withJob = withAlongside({ ...current, jobs: [...current.jobs, { ...job, urgent: true }] });
   const added = withJob.jobs.find((j) => j.id === job.id)!;
   const fitted = fitIntoFreeTime(current, withJob, new Set([job.id]), settings);
   if (!outcomeOf(fitted, added, settings).atRisk && qcOnTime(fitted, reviewerChanged(current, withJob), settings)) {
@@ -366,13 +404,20 @@ function proposeUrgentJob(current: Schedule, job: Job, review: (s: Schedule) => 
   return reflow(current, withJob, touched, opening, settings);
 }
 
-// A reflow with touched-only ripple: see planTouched. If that leaves Jobs At-risk, it reassigns them one at a time while
+// A reflow with touched-only ripple: see planTouched. The touched Designers are those the change lands on, and those
+// with Overtime approved alongside it. If that leaves Jobs At-risk, it reassigns them one at a time while
 // that helps (see reassign), and the pull-in fallback re-plans one more Designer at a time (see pullIn).
 // Jobs reviewed while away get Reviewer suggestions whatever their outcome: their Reviewer is on leave.
 function reflow(
-  current: Schedule, next: Schedule, touched: Set<string>, opening: string, settings: PlanningSettings,
+  current: Schedule, next: Schedule, landedOn: Set<string>, opening: string, settings: PlanningSettings,
   reviewedWhileAway = new Set<string>(),
 ): Proposal {
+  // Overtime touches its Designer too, so their days are re-planned to use it.
+  const extended = [...overtimeAdded(current, next)].filter((id) => !landedOn.has(id));
+  const touched = new Set([...landedOn, ...extended]);
+  const overtimeNote = extended.length && landedOn.size
+    ? [`${namesOf(next, new Set(extended))}'s days are re-planned too, to use the Overtime.`]
+    : [];
   const { schedule, pulledIn } = reassign(next, touched, reviewerChanged(current, next), settings);
   const inPlay = new Set([...touched, ...pulledIn.map((x) => x.designerId)]);
   const title = (jobId: string) => `"${schedule.jobs.find((j) => j.id === jobId)!.title}"`;
@@ -381,7 +426,7 @@ function reflow(
   const moveNotes = [...moved].map((id) =>
     `${title(id)} moves from ${name(designerOf(next, id))} to ${name(designerOf(schedule, id))}, into ${name(designerOf(schedule, id))}'s free time.`);
   const pullInNotes = pulledIn.map((x) => `${name(x.designerId)}'s own work moves too, to keep ${listOf(x.forJobs.map(title))} on time.`);
-  const notes = [opening, ...moveNotes, ...pullInNotes, ...rippleNotes(current, schedule, inPlay, settings)];
+  const notes = [opening, ...overtimeNote, ...moveNotes, ...pullInNotes, ...rippleNotes(current, schedule, inPlay, settings)];
   const p = proposal('reflow', current, schedule, notes, settings, pulledIn, reviewedWhileAway);
   // A moved Job's pieces always change, since they land on someone else.
   const changes = p.changes.map((c) =>
@@ -603,7 +648,7 @@ function proposal(
   const reviewerSuggestions = kind === 'reflow' ? suggestReviewers(next, pulledIn, reviewedWhileAway, settings) : [];
   return {
     kind, settings, schedule: next, outcomes: outcomesOf(next, settings), changes: changesBetween(current, next), pulledIn,
-    leaveDecisions: [], reviewerSuggestions,
+    leaveDecisions: [], reviewerSuggestions, overtimeTotals: overtimeTotals(next),
     notes: [...notes, ...suggestionNotes(next, reviewerSuggestions, pulledIn)],
   };
 }

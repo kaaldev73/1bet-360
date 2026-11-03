@@ -65,6 +65,7 @@ export function sampleTeam(): Schedule {
     jobs,
     leave: {},
     interruptions: {},
+    overtime: {},
     allocations: [],
   };
 }
